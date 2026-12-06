@@ -136,7 +136,7 @@ impl DirectoryChain {
         Ok(())
     }
 
-    fn leaf(&self) -> Identity {
+    pub(crate) fn leaf(&self) -> Identity {
         self.0.last().expect("canonical directory has a root").2
     }
 

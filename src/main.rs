@@ -16,8 +16,12 @@
 //! - `main.rs` orchestrates entry points, then delegates filesystem scanning/writing through `generation`.
 //! - The selected output path may be the default `tags_output.txt` or any caller-provided file path.
 
+mod catalog;
+mod catalog_job;
+mod catalog_policy;
 mod cli;
 mod context;
+mod detection;
 mod file_ops;
 mod filetypes;
 mod generation;
