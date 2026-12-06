@@ -468,6 +468,7 @@ fn launch_output_file(path: &Path) -> io::Result<()> {
 fn launch_output_file_platform(path: &Path) -> io::Result<()> {
     std::process::Command::new("notepad")
         .arg(path)
+        .stdout(std::process::Stdio::null())
         .spawn()
         .map(|_| ())
 }
@@ -495,6 +496,62 @@ pub(crate) fn open_file_with_default(
     evidence: Option<&crate::publication::PublishedArtifact>,
     cancel: &crate::context::Cancellation,
 ) -> io::Result<()> {
+    open_verified_output(path, evidence, cancel, launch_output_file)
+}
+
+pub(crate) fn open_published_artifact(
+    artifact: &crate::publication::PublishedArtifact,
+    cancel: &crate::context::Cancellation,
+) -> io::Result<()> {
+    open_verified_output(&artifact.path, Some(artifact), cancel, |path| {
+        #[cfg(windows)]
+        {
+            launch_headless_editor(path, |mut command| command.spawn().map(|_| ()))
+        }
+        #[cfg(not(windows))]
+        launch_output_file(path)
+    })
+}
+
+#[cfg(windows)]
+fn launch_headless_editor(
+    path: &Path,
+    launch: impl FnOnce(std::process::Command) -> io::Result<()>,
+) -> io::Result<()> {
+    use std::os::windows::ffi::OsStringExt;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetSystemDirectoryW(buffer: *mut u16, size: u32) -> u32;
+    }
+    // Use the OS directory, not PATH, CWD, SystemRoot, or a file association.
+    let mut wide = vec![0u16; 32_768];
+    // SAFETY: the writable buffer holds exactly the supplied number of WCHARs.
+    let len = unsafe { GetSystemDirectoryW(wide.as_mut_ptr(), wide.len() as u32) } as usize;
+    if len == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if len >= wide.len() {
+        return Err(io::Error::other(
+            "Windows system directory exceeds the path buffer",
+        ));
+    }
+    let system = std::path::PathBuf::from(std::ffi::OsString::from_wide(&wide[..len]));
+    if !system.is_absolute() {
+        return Err(io::Error::other(
+            "Windows returned a nonabsolute system directory",
+        ));
+    }
+    let mut command = std::process::Command::new(system.join("notepad.exe"));
+    command.arg(path).stdout(std::process::Stdio::null());
+    launch(command)
+}
+
+fn open_verified_output(
+    path: &Path,
+    evidence: Option<&crate::publication::PublishedArtifact>,
+    cancel: &crate::context::Cancellation,
+    launch: impl FnOnce(&Path) -> io::Result<()>,
+) -> io::Result<()> {
     if !path.is_absolute() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -508,7 +565,31 @@ pub(crate) fn open_file_with_default(
     cancel.check()?;
     // Keep the no-follow handle and guarded parent alive across the OS launch.
     // The launcher still resolves the path; that final OS-level race is unavoidable.
-    launch_output_file(path)
+    launch(path)
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn headless_editor_does_not_search_untrusted_working_directory() -> io::Result<()> {
+    let cwd = tempfile::tempdir()?;
+    let impostor = cwd.path().join("notepad.exe");
+    std::fs::write(&impostor, b"synthetic non-executable fixture")?;
+    let artifact = cwd.path().join("synthetic output.txt");
+    launch_headless_editor(&artifact, |mut command| {
+        command.current_dir(cwd.path()).env("PATH", cwd.path());
+        let editor = Path::new(command.get_program());
+        assert!(editor.is_absolute());
+        assert_eq!(editor.file_name().unwrap(), "notepad.exe");
+        assert_ne!(
+            editor.parent().unwrap().canonicalize()?,
+            cwd.path().canonicalize()?
+        );
+        assert_eq!(
+            command.get_args().collect::<Vec<_>>(),
+            [artifact.as_os_str()]
+        );
+        Ok(()) // Inspect only; never spawn the editor or the synthetic file.
+    })
 }
 
 #[cfg(windows)]
@@ -721,6 +802,22 @@ pub(crate) fn reveal_artifact_with_default(
     evidence: Option<&crate::publication::PublishedArtifact>,
     cancel: &crate::context::Cancellation,
 ) -> io::Result<RevealOutcome> {
+    reveal_artifact(path, evidence, cancel, true)
+}
+
+pub(crate) fn reveal_published_artifact(
+    evidence: &crate::publication::PublishedArtifact,
+    cancel: &crate::context::Cancellation,
+) -> io::Result<RevealOutcome> {
+    reveal_artifact(&evidence.path, Some(evidence), cancel, false)
+}
+
+fn reveal_artifact(
+    path: &Path,
+    evidence: Option<&crate::publication::PublishedArtifact>,
+    cancel: &crate::context::Cancellation,
+    allow_missing: bool,
+) -> io::Result<RevealOutcome> {
     if !path.is_absolute() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -732,7 +829,7 @@ pub(crate) fn reveal_artifact_with_default(
     let parent = output_parent(path)?;
     let mut verified = match VerifiedOutput::open(path, evidence, &parent_guard, cancel) {
         Ok(verified) => verified,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+        Err(error) if allow_missing && error.kind() == io::ErrorKind::NotFound => {
             cancel.check()?;
             parent_guard.check()?;
             return open_missing_output_parent(path, |folder| {
@@ -743,7 +840,7 @@ pub(crate) fn reveal_artifact_with_default(
         Err(error) => return Err(error),
     };
     if let Err(error) = verified.verify_contents(cancel) {
-        if error.kind() == io::ErrorKind::NotFound {
+        if allow_missing && error.kind() == io::ErrorKind::NotFound {
             cancel.check()?;
             parent_guard.check()?;
             return open_missing_output_parent(path, |folder| {
@@ -767,6 +864,10 @@ pub(crate) fn reveal_artifact_with_default(
             },
             |folder| {
                 parent_guard.check()?;
+                if !allow_missing {
+                    verified.check_current_path()?;
+                    cancel.check()?;
+                }
                 open_folder_with_default(folder)
             },
         )

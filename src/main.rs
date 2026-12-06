@@ -9,6 +9,7 @@ mod cli;
 mod context;
 mod context_adapter;
 mod context_cli;
+mod context_delivery;
 mod context_selection;
 mod detail_transform;
 mod detection;

@@ -11,6 +11,7 @@ use std::time::SystemTime;
 use tempfile::{Builder, NamedTempFile};
 
 pub(crate) const TEMP_PREFIX: &str = ".cfw-export-";
+pub(crate) const WRAPPER_REPLACEMENT_LIMIT: u64 = 64 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Identity(u64, u64);
@@ -20,7 +21,7 @@ pub(crate) struct Stamp {
     pub(crate) identity: Identity,
     pub(crate) links: u64,
     pub(crate) size: u64,
-    modified: SystemTime,
+    pub(crate) modified: SystemTime,
 }
 
 pub(crate) type Fingerprint = [u8; 32];
@@ -390,6 +391,54 @@ pub(crate) struct Destination {
     existing: Option<(File, Stamp, Fingerprint)>,
     existing_path: Option<PathBuf>,
     in_root: bool,
+    verified: bool,
+    headless: bool,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum Replacement {
+    Verified,
+    Never,
+    External,
+}
+
+pub(crate) enum VerificationChunk {
+    Temporary,
+    Destination,
+}
+
+fn check_headless_output_path(path: &Path) -> io::Result<()> {
+    if path.components().any(is_git_component) {
+        return Err(unsafe_path("cannot export into Git internals"));
+    }
+    if path.ancestors().any(crate::catalog_policy::protected) {
+        return Err(unsafe_path("protected output path"));
+    }
+    if let Some(name) = path.file_name() {
+        let name = name.as_encoded_bytes();
+        if name.eq_ignore_ascii_case(b".gitignore") {
+            return Err(unsafe_path(
+                "a Git ignore control cannot be an output destination",
+            ));
+        }
+        if name
+            .get(..TEMP_PREFIX.len())
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(TEMP_PREFIX.as_bytes()))
+        {
+            return Err(unsafe_path("reserved temporary export filename"));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn headless_output_actual_path(file: &File, _: &Path) -> io::Result<PathBuf> {
+    final_path(file)
+}
+
+#[cfg(not(windows))]
+fn headless_output_actual_path(_: &File, path: &Path) -> io::Result<PathBuf> {
+    path.canonicalize()
 }
 
 impl Destination {
@@ -397,6 +446,24 @@ impl Destination {
         root: &DirectoryChain,
         requested: &Path,
         preview: Option<(&Cancellation, &PreviewBudget)>,
+    ) -> io::Result<Self> {
+        Self::classify_inner(root, requested, preview, None)
+    }
+
+    pub(crate) fn classify_headless(
+        root: &DirectoryChain,
+        requested: &Path,
+        policy: Replacement,
+        cancel: &Cancellation,
+    ) -> io::Result<Self> {
+        Self::classify_inner(root, requested, None, Some((policy, cancel)))
+    }
+
+    fn classify_inner(
+        root: &DirectoryChain,
+        requested: &Path,
+        preview: Option<(&Cancellation, &PreviewBudget)>,
+        headless: Option<(Replacement, &Cancellation)>,
     ) -> io::Result<Self> {
         // Path::file_name/parent normalize away terminal separators and `/.`.
         // Do not turn a directory-only spelling into permission to replace a file.
@@ -432,12 +499,25 @@ impl Destination {
         let parent = Arc::new(DirectoryChain::capture(&parent_path)?);
         let in_root = parent.0.iter().any(|(_, _, id)| *id == root.leaf());
         let path = parent_path.join(name);
+        if headless.is_some() {
+            check_headless_output_path(&path)?;
+        }
+        let mut verified = false;
+        let mut actual_path = None;
         let existing = match fs::symlink_metadata(&path) {
             Err(err) if err.kind() == ErrorKind::NotFound => None,
             Err(err) => return Err(err),
             Ok(_) => {
+                if matches!(headless, Some((Replacement::Never, _))) {
+                    return Err(unsafe_path("output already exists (--overwrite never)"));
+                }
                 let mut file = open_file(&path)?;
                 let stamp = inspect(&file)?;
+                if headless.is_some() {
+                    let actual = headless_output_actual_path(&file, &path)?;
+                    check_headless_output_path(&actual)?;
+                    actual_path = Some(actual);
+                }
                 // A second link could be an ignored/pruned source. Do not try to
                 // enumerate the volume to prove otherwise.
                 if stamp.links != 1 {
@@ -448,33 +528,55 @@ impl Destination {
                 if let Some((_, budget)) = preview {
                     budget.check_file(stamp)?;
                 }
-                let digest = if in_root {
+                let must_verify = in_root || matches!(headless, Some((Replacement::Verified, _)));
+                let digest = if must_verify {
                     let mut reader = BufReader::new(&mut file);
                     let mut bytes = Vec::new();
-                    if !matches!(reader.fill_buf()?.first(), Some(b'<' | b'*')) || {
-                        if let Some((cancel, budget)) = preview {
-                            read_chunks(&mut reader, cancel, Some(budget), |chunk| {
-                                bytes.extend_from_slice(chunk)
-                            })?;
-                        } else {
-                            reader.read_to_end(&mut bytes)?;
+                    if !matches!(reader.fill_buf()?.first(), Some(b'<' | b'*'))
+                        || {
+                            if let Some((cancel, budget)) = preview {
+                                read_chunks(&mut reader, cancel, Some(budget), |chunk| {
+                                    bytes.extend_from_slice(chunk)
+                                })?;
+                            } else if let Some((_, cancel)) = headless {
+                                if stamp.size > WRAPPER_REPLACEMENT_LIMIT {
+                                    return Err(Error::other("existing wrapper candidate exceeds the bounded classification limit"));
+                                }
+                                read_chunks(
+                                    reader.take(WRAPPER_REPLACEMENT_LIMIT + 1),
+                                    cancel,
+                                    None,
+                                    |chunk| bytes.extend_from_slice(chunk),
+                                )?;
+                            } else {
+                                reader.read_to_end(&mut bytes)?;
+                            }
+                            !replaceable_wrapper(&bytes)
                         }
-                        !replaceable_wrapper(&bytes)
-                    } {
-                        return Err(unsafe_path(
-                            "existing in-project output is not a verified wrapper artifact",
-                        ));
+                    {
+                        return Err(unsafe_path(if headless.is_some() {
+                            "existing output is not a replaceable wrapper"
+                        } else {
+                            "existing in-project output is not a verified wrapper artifact"
+                        }));
                     }
+                    verified = true;
                     Sha256::digest(&bytes).into()
                 } else if let Some((cancel, budget)) = preview {
                     fingerprint_checked(&mut file, cancel, Some(budget))?
+                } else if let Some((_, cancel)) = headless {
+                    fingerprint_checked(&mut file, cancel, None)?
                 } else {
                     fingerprint(&mut file)?
                 };
                 Some((file, stamp, digest))
             }
         };
-        let existing_path = existing.as_ref().map(|_| path.canonicalize()).transpose()?;
+        let existing_path = if headless.is_some() {
+            actual_path
+        } else {
+            existing.as_ref().map(|_| path.canonicalize()).transpose()?
+        };
         let output = Self {
             path,
             requested_parent,
@@ -482,9 +584,27 @@ impl Destination {
             existing,
             existing_path,
             in_root,
+            verified,
+            headless: headless.is_some(),
         };
-        output.check_with_budget(preview)?;
+        output.check_with_budget(
+            preview
+                .map(|(cancel, budget)| (cancel, Some(budget)))
+                .or_else(|| headless.map(|(_, cancel)| (cancel, None))),
+        )?;
         Ok(output)
+    }
+
+    pub(crate) fn existing_stamp(&self) -> Option<Stamp> {
+        self.existing.as_ref().map(|(_, stamp, _)| *stamp)
+    }
+
+    pub(crate) fn parent_identity(&self) -> Identity {
+        self.parent.leaf()
+    }
+
+    pub(crate) fn verified(&self) -> bool {
+        self.verified
     }
 
     pub(crate) fn is_in_root(&self) -> bool {
@@ -510,14 +630,33 @@ impl Destination {
         Ok(())
     }
 
-    fn check(&self) -> io::Result<()> {
-        self.check_with_budget(None)
+    pub(crate) fn check(&self, cancel: &Cancellation) -> io::Result<()> {
+        self.check_with_budget(Some((cancel, None)))
     }
 
     fn check_with_budget(
         &self,
-        preview: Option<(&Cancellation, &PreviewBudget)>,
+        checked_read: Option<(&Cancellation, Option<&PreviewBudget>)>,
     ) -> io::Result<()> {
+        self.check_state(
+            |current, digest| {
+                Ok(match checked_read {
+                    Some((cancel, budget)) => fingerprint_checked(current, cancel, budget)?,
+                    None => fingerprint(current)?,
+                } == *digest)
+            },
+            checked_read.map(|(cancel, _)| cancel),
+        )
+    }
+
+    fn check_state(
+        &self,
+        verify: impl FnOnce(&mut File, &Fingerprint) -> io::Result<bool>,
+        cancel: Option<&Cancellation>,
+    ) -> io::Result<()> {
+        if let Some(cancel) = cancel {
+            cancel.check()?;
+        }
         self.parent.check()?;
         if inspect(&open(&self.requested_parent.canonicalize()?, true)?)?.identity
             != self.parent.leaf()
@@ -528,15 +667,22 @@ impl Destination {
             (None, Err(err)) if err.kind() == ErrorKind::NotFound => true,
             (Some((_, old, digest)), Ok(_)) => {
                 let mut current = open_file(&self.path)?;
+                let valid_path = |file: &File| -> io::Result<bool> {
+                    if !self.headless {
+                        return Ok(true);
+                    }
+                    let path = headless_output_actual_path(file, &self.path)?;
+                    check_headless_output_path(&path)?;
+                    Ok(self.existing_path.as_ref() == Some(&path))
+                };
                 inspect(&current)? == *old
-                    && match preview {
-                        Some((cancel, budget)) => {
-                            fingerprint_checked(&mut current, cancel, Some(budget))?
-                        }
-                        None => fingerprint(&mut current)?,
-                    } == *digest
+                    && valid_path(&current)?
+                    && verify(&mut current, digest)?
                     && inspect(&current)? == *old
-                    && inspect(&open_file(&self.path)?)? == *old
+                    && {
+                        let now = open_file(&self.path)?;
+                        inspect(&now)? == *old && valid_path(&now)?
+                    }
             }
             _ => false,
         };
@@ -548,8 +694,8 @@ impl Destination {
         Ok(())
     }
 
-    pub(crate) fn temporary(&self) -> io::Result<Temporary> {
-        self.check()?;
+    pub(crate) fn temporary(&self, cancel: &Cancellation) -> io::Result<Temporary> {
+        self.check(cancel)?;
         let mut file = Builder::new()
             .prefix(TEMP_PREFIX)
             .tempfile_in(self.path.parent().unwrap())?;
@@ -560,13 +706,14 @@ impl Destination {
         })
     }
 
-    pub(crate) fn publish(
+    pub(crate) fn publish_checked(
         mut self,
         mut temporary: Temporary,
         finalized: Stamp,
         expected_bytes: Fingerprint,
         cancel: &Cancellation,
-        after_first_verification_chunk: impl FnOnce() -> io::Result<()>,
+        mut after_first_verification_chunk: impl FnMut(VerificationChunk) -> io::Result<()>,
+        check_inputs: impl FnOnce() -> io::Result<()>,
     ) -> io::Result<PublishedArtifact> {
         temporary.check()?;
         if inspect(temporary.file())? != finalized {
@@ -576,12 +723,9 @@ impl Destination {
         // Hash the temporary through the cancellation-aware reader. Keep the
         // injection point after a real digest chunk so tests can cancel or
         // change the destination during verification, not before it starts.
-        if fingerprint_checked_with_hook(
-            temporary.file_mut(),
-            cancel,
-            None,
-            after_first_verification_chunk,
-        )? != expected_bytes
+        if fingerprint_checked_with_hook(temporary.file_mut(), cancel, None, || {
+            after_first_verification_chunk(VerificationChunk::Temporary)
+        })? != expected_bytes
         {
             return Err(unsafe_path(
                 "temporary export content changed after rendering",
@@ -591,12 +735,28 @@ impl Destination {
         if inspect(temporary.file())? != finalized {
             return Err(unsafe_path("temporary export changed during verification"));
         }
-        // Verify the destination after the potentially long temporary digest
-        // read, so a replacement during that read is not silently clobbered.
-        self.check()?;
+        // Put both potentially long output digest reads before live source and
+        // ignore checks. Only cheap output freshness checks follow those.
+        self.check_state(
+            |current, digest| {
+                Ok(fingerprint_checked_with_hook(current, cancel, None, || {
+                    after_first_verification_chunk(VerificationChunk::Destination)
+                })? == *digest)
+            },
+            Some(cancel),
+        )?;
+        check_inputs()?;
+        self.check_state(|_, _| Ok(true), Some(cancel))?;
+        temporary.check()?;
+        if inspect(temporary.file())? != finalized {
+            return Err(unsafe_path("temporary export changed before commit"));
+        }
         cancel.check()?;
         // tempfile uses an atomic replacing rename on Windows and Unix.
         // No portable compare-and-replace rename exists for an existing name.
+        // These are sequential checks, not an atomic snapshot: input changes
+        // after their checks and same-stamp output changes after hashing may
+        // escape detection, as may changes in the final pathname race.
         let published_path = self.path.clone();
         let file = temporary.file.take().unwrap();
         let replacing = self.existing.is_some();

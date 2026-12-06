@@ -3,13 +3,16 @@
 //! races with concurrent renames/replacements. This is not an export authorization.
 #![allow(dead_code)]
 
-use crate::catalog_policy::{matcher, protected, CatalogPolicy, Evidence, Reason};
+use crate::catalog_policy::{matcher, protected, scoped_matcher, CatalogPolicy, Evidence, Reason};
 use crate::context::{Cancellation, RelativeKey};
 use crate::detection::{
     DetectionAccumulator, DetectionReport, ManifestObservation, RowDetection, MANIFEST_LIMIT,
 };
 use crate::file_ops::{is_git_component, is_link, verified_wrapper, FOOTER};
-use crate::publication::{inspect, open_file, DirectoryChain, Identity, TEMP_PREFIX};
+use crate::publication::{
+    fingerprint, fingerprint_checked, inspect, open_file, DirectoryChain, Fingerprint, Identity,
+    Stamp, TEMP_PREFIX,
+};
 use ignore::gitignore::Gitignore;
 use std::collections::BTreeMap;
 use std::fs;
@@ -345,6 +348,31 @@ impl ControlError {
             Self::TooLarge | Self::InvalidEncoding => ErrorKind::InvalidData,
         }
     }
+
+    fn mutation(&self) -> bool {
+        matches!(self, Self::Unavailable(error) if is_mutation(error))
+    }
+}
+
+#[derive(Debug)]
+struct CatalogMutation(&'static str);
+
+impl std::fmt::Display for CatalogMutation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+impl std::error::Error for CatalogMutation {}
+
+fn mutation(message: &'static str) -> io::Error {
+    Error::other(CatalogMutation(message))
+}
+
+fn is_mutation(error: &io::Error) -> bool {
+    error
+        .get_ref()
+        .is_some_and(|cause| cause.is::<CatalogMutation>())
 }
 
 #[derive(Debug)]
@@ -352,6 +380,46 @@ enum WrapperProbe {
     Ordinary,
     Artifact,
     Inconclusive,
+}
+
+/// Trusted active controls (including confirmed absence) for traversed scopes.
+/// A blocked scope contributes no descendants and needs no commit evidence.
+#[derive(Default)]
+pub(crate) struct IgnoreControls(BTreeMap<RelativeKey, Option<(Stamp, Fingerprint)>>);
+
+impl IgnoreControls {
+    pub(crate) fn check(
+        &self,
+        root: &Path,
+        chain: &DirectoryChain,
+        cancel: &Cancellation,
+    ) -> io::Result<()> {
+        for (key, expected) in &self.0 {
+            cancel.check()?;
+            let path = root.join(key.as_path());
+            let unchanged = match expected {
+                None => fs::symlink_metadata(&path).is_err_and(|e| e.kind() == ErrorKind::NotFound),
+                Some((stamp, digest)) => {
+                    let mut file = chain.open_source(root, key)?;
+                    inspect(&file)? == *stamp
+                        && fingerprint_checked(
+                            &mut (&mut file).take(IGNORE_LIMIT as u64 + 1),
+                            cancel,
+                            None,
+                        )? == *digest
+                        && inspect(&file)? == *stamp
+                        && inspect(&chain.open_source(root, key)?)? == *stamp
+                }
+            };
+            if !unchanged {
+                return Err(Error::other(format!(
+                    "Git ignore control {:?} changed; retry",
+                    key.as_path()
+                )));
+            }
+        }
+        Ok(())
+    }
 }
 
 struct Scan<'a> {
@@ -368,6 +436,7 @@ struct Scan<'a> {
     detection: DetectionAccumulator,
     entries: Vec<Entry>,
     diagnostics: Vec<Diagnostic>,
+    controls: Option<&'a mut IgnoreControls>,
 }
 
 impl Scan<'_> {
@@ -407,7 +476,7 @@ impl Scan<'_> {
         key: &RelativeKey,
         guard: &DirectoryChain,
         limit: usize,
-    ) -> Result<String, ControlError> {
+    ) -> Result<(String, Stamp), ControlError> {
         self.cancel.check()?;
         let path = self.root.join(key.as_path());
         if self.artifacts.excludes(&path) && self.request.policy.headless {
@@ -435,13 +504,23 @@ impl Scan<'_> {
         let mut bytes = Vec::new();
         (&file).take(limit as u64 + 1).read_to_end(&mut bytes)?;
         guard.check()?;
-        if before != inspect(&file)? {
+        if self.request.policy.headless {
+            let current = self
+                .chain
+                .open_source(self.root, key)
+                .and_then(|f| inspect(&f));
+            if before != inspect(&file)? || !current.is_ok_and(|stamp| stamp == before) {
+                return Err(mutation("catalog control file changed").into());
+            }
+        } else if before != inspect(&file)? {
             return Err(invalid("control file changed").into());
         }
         if bytes.len() > limit {
             return Err(ControlError::TooLarge);
         }
-        String::from_utf8(bytes).map_err(|_| ControlError::InvalidEncoding)
+        String::from_utf8(bytes)
+            .map(|text| (text, before))
+            .map_err(|_| ControlError::InvalidEncoding)
     }
 
     fn wrapper(
@@ -495,7 +574,11 @@ impl Scan<'_> {
                 .take(WRAPPER_LIMIT + 1)
                 .read_to_end(&mut bytes)?;
             if bytes.len() as u64 != size {
-                return Err(invalid("artifact candidate changed size"));
+                return Err(if self.request.policy.headless {
+                    mutation("artifact candidate changed size")
+                } else {
+                    invalid("artifact candidate changed size")
+                });
             }
             Ok(if verified_wrapper(&bytes) {
                 WrapperProbe::Artifact
@@ -504,7 +587,15 @@ impl Scan<'_> {
             })
         })();
         self.cancel.check()?;
-        if before != inspect(file)? {
+        if self.request.policy.headless {
+            let current = self
+                .chain
+                .open_source(self.root, key)
+                .and_then(|f| inspect(&f));
+            if before != inspect(file)? || !current.is_ok_and(|stamp| stamp == before) {
+                return Err(mutation("artifact candidate changed"));
+            }
+        } else if before != inspect(file)? {
             return Err(invalid("artifact candidate changed"));
         }
         parent.check()?;
@@ -580,15 +671,34 @@ impl Scan<'_> {
         if self.request.policy.gitignore {
             let key = RelativeKey::new(&relative.join(".gitignore"))?;
             match self.read_text(&key, guard, IGNORE_LIMIT) {
-                Ok(text) => {
-                    let (compiled, errors) =
-                        matcher(&path, Some(key.as_path().to_owned()), text.lines());
+                Ok((text, stamp)) => {
+                    let rules = if self.request.policy.headless {
+                        // Match Git's treatment of a UTF-8 BOM at file start.
+                        text.trim_start_matches('\u{feff}')
+                    } else {
+                        &text
+                    };
+                    let (compiled, errors) = scoped_matcher(
+                        &path,
+                        key.as_path().to_owned(),
+                        rules.lines(),
+                        self.request.policy.headless,
+                    );
                     if errors != 0 {
                         self.diagnostic(
-                            Some(key),
+                            Some(key.clone()),
                             "parse Git ignore rules",
                             ErrorKind::InvalidData,
                         )?;
+                        if self.request.policy.headless {
+                            self.counts.unreadable += 1;
+                            return Ok(());
+                        }
+                    }
+                    if let Some(controls) = self.controls.as_mut() {
+                        controls
+                            .0
+                            .insert(key, Some((stamp, fingerprint(text.as_bytes())?)));
                     }
                     if let Some(compiled) = compiled {
                         self.git.push(compiled);
@@ -605,8 +715,33 @@ impl Scan<'_> {
                         ErrorKind::PermissionDenied,
                     );
                 }
-                Err(error) if error.kind() == ErrorKind::NotFound => {}
-                Err(error) => self.diagnostic(Some(key), "read Git ignore rules", error.kind())?,
+                Err(error)
+                    if error.kind() == ErrorKind::NotFound
+                        && (!self.request.policy.headless
+                            || fs::symlink_metadata(self.root.join(key.as_path()))
+                                .is_err_and(|e| e.kind() == ErrorKind::NotFound)) =>
+                {
+                    if let Some(controls) = self.controls.as_mut() {
+                        controls.0.insert(key, None);
+                    }
+                }
+                Err(error) => {
+                    self.cancel.check()?;
+                    if error.mutation() {
+                        self.diagnostic(
+                            Some(key),
+                            "Git ignore control changed during discovery",
+                            ErrorKind::Other,
+                        )?;
+                        self.flush()?;
+                        return Err(mutation("Git ignore control changed during discovery"));
+                    }
+                    self.diagnostic(Some(key), "read Git ignore rules", error.kind())?;
+                    if self.request.policy.headless {
+                        self.counts.unreadable += 1;
+                        return Ok(());
+                    }
+                }
             }
         }
         // bin/obj need sibling project-file evidence even when the directory
@@ -735,6 +870,15 @@ impl Scan<'_> {
                         Ok(()) => {}
                         Err(error) => {
                             self.cancel.check()?;
+                            if is_mutation(&error) {
+                                self.diagnostic(
+                                    Some(entry.key.clone()),
+                                    "source changed during discovery",
+                                    ErrorKind::Other,
+                                )?;
+                                self.flush()?;
+                                return Err(error);
+                            }
                             if admit || !self.request.policy.headless {
                                 self.unreadable(&mut entry, "inspect file", error.kind())?;
                             }
@@ -802,6 +946,12 @@ impl Scan<'_> {
         parent.check()?;
         let file = self.chain.open_source(self.root, &entry.key)?;
         let stamp = inspect(&file)?;
+        if admit
+            && self.request.policy.headless
+            && (entry.bytes != Some(stamp.size) || entry.modified != Some(stamp.modified))
+        {
+            return Err(mutation("source metadata changed"));
+        }
         entry.identity = Some(stamp.identity);
         if self.artifacts.identities.contains(&stamp.identity) {
             entry.reason = Reason::Artifact;
@@ -831,12 +981,15 @@ impl Scan<'_> {
             let manifest = if self.detection.wants_manifest(name) && !protected(entry.key.as_path())
             {
                 match self.read_text(&entry.key, parent, MANIFEST_LIMIT) {
-                    Ok(value) => {
+                    Ok((value, _)) => {
                         text = value;
                         ManifestObservation::Text(&text)
                     }
                     Err(error) => {
                         self.cancel.check()?;
+                        if error.mutation() {
+                            return Err(mutation("detection manifest changed during discovery"));
+                        }
                         self.diagnostic(
                             Some(entry.key.clone()),
                             "read detection manifest",
@@ -876,8 +1029,15 @@ pub(crate) fn scan_headless(
     hook: Hook<'_>,
     artifacts: Artifacts,
     excludes: Gitignore,
+    controls: &mut IgnoreControls,
 ) -> ScanUpdate {
-    scan_inner(request, cancel, emit, hook, Some((artifacts, excludes)))
+    scan_inner(
+        request,
+        cancel,
+        emit,
+        hook,
+        Some((artifacts, excludes, controls)),
+    )
 }
 
 fn scan_inner(
@@ -885,7 +1045,7 @@ fn scan_inner(
     cancel: &Cancellation,
     emit: &mut dyn FnMut(ScanUpdate) -> bool,
     hook: Hook<'_>,
-    headless: Option<(Artifacts, Gitignore)>,
+    headless: Option<(Artifacts, Gitignore, &mut IgnoreControls)>,
 ) -> ScanUpdate {
     let empty = |outcome| ScanUpdate::Finished {
         outcome,
@@ -917,8 +1077,8 @@ fn scan_inner(
     if !emit(ScanUpdate::Validated(root.clone())) {
         return empty(Outcome::Cancelled);
     }
-    let (artifacts, user, errors) = match headless {
-        Some((artifacts, excludes)) => (Ok(artifacts), Some(excludes), 0),
+    let (artifacts, user, errors, controls) = match headless {
+        Some((artifacts, excludes, controls)) => (Ok(artifacts), Some(excludes), 0, Some(controls)),
         None => {
             let (user, errors) = matcher(
                 &root.path,
@@ -934,6 +1094,7 @@ fn scan_inner(
                 Artifacts::load(&request.artifacts, &root.path, cancel),
                 user,
                 errors,
+                None,
             )
         }
     };
@@ -981,6 +1142,7 @@ fn scan_inner(
         detection: DetectionAccumulator::default(),
         entries: vec![],
         diagnostics: vec![],
+        controls,
     };
     let result = (|| {
         if errors != 0 || request.policy.patterns.len() > 1024 {
@@ -995,6 +1157,8 @@ fn scan_inner(
             .is_err_and(|e| e.kind() == ErrorKind::Interrupted)
     {
         Outcome::Cancelled
+    } else if result.as_ref().is_err_and(is_mutation) {
+        Outcome::Rejected
     } else if scan.counts.diagnostics != 0 || result.is_err() {
         Outcome::Partial
     } else {
@@ -1564,6 +1728,7 @@ pub(crate) mod tests {
             detection: DetectionAccumulator::default(),
             entries: vec![],
             diagnostics: vec![],
+            controls: None,
         };
         let error = scan
             .wrapper(&pinned, &key("nested/probe.txt"), &parent, size as u64)

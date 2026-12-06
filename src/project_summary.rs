@@ -536,7 +536,12 @@ pub(crate) fn manifest_rows<'a>(
     Ok((rows.into_values().collect(), capped))
 }
 
-pub(crate) fn declarations(name: &str, text: &str) -> Vec<String> {
+pub(crate) struct Declarations {
+    pub lines: Vec<String>,
+    pub complete: bool,
+}
+
+pub(crate) fn declarations(name: &str, text: &str) -> Declarations {
     const GROUPS: &[&str] = &[
         "dependencies",
         "dev-dependencies",
@@ -554,9 +559,12 @@ pub(crate) fn declarations(name: &str, text: &str) -> Vec<String> {
         _ => None,
     };
     let Some(value) = value.filter(|value| value.is_object()) else {
-        return vec![
-            "Dependency declarations unavailable (invalid or unsupported manifest)".into(),
-        ];
+        return Declarations {
+            lines: vec![
+                "Dependency declarations unavailable (invalid or unsupported manifest)".into(),
+            ],
+            complete: false,
+        };
     };
     let mut result = Vec::new();
     let mut add = |prefix: &str, value: &serde_json::Value| {
@@ -622,10 +630,14 @@ pub(crate) fn declarations(name: &str, text: &str) -> Vec<String> {
             }
         }
     }
+    let complete = result.len() < 64;
     if result.is_empty() {
         result.push("No supported dependency declarations found".into());
     } else if result.len() == 64 {
         result.push("Declaration listing capped at 64 entries".into());
     }
-    result
+    Declarations {
+        lines: result,
+        complete,
+    }
 }

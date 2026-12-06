@@ -1,4 +1,4 @@
-//! Headless recipe parsing and preflight. Publication remains deliberately gated until M2-B.
+//! Headless recipe parsing and preflight.
 use crate::{
     context::RelativeKey,
     file_ops::is_git_component,
@@ -9,7 +9,7 @@ use crate::{
     search::{Mode, Query},
 };
 use clap::{Args, ValueEnum};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeSet,
     env, fs,
@@ -24,7 +24,7 @@ pub(crate) const MAX_SEARCH_QUERIES: usize = 64;
 
 macro_rules! modes {
     ($($name:ident { $($value:ident),+ }),+ $(,)?) => {$(
-        #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, Deserialize)]
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, Deserialize, Serialize)]
         #[serde(rename_all = "kebab-case")]
         pub(crate) enum $name { $($value),+ }
     )+};
@@ -241,7 +241,19 @@ full detail, standard summary, detect duplicates, ai-text, text report,
 verified overwrite, no post-actions. Inputs: 1 MiB/file, 8 MiB total, 128 files.
 Search accepts at most 64 queries per invocation.
 Repeated queries share the 50,000-candidate, 128 MiB and 2,000-result limits.
-Generation, including dry-run, is not yet available.")]
+Dry-run plans only (no output or post-actions). Publication currently requires
+explicit --format tagged; ai-text publication and instruction composition are
+not yet available. No fallback is performed.
+Verified overwrite requires a complete recognized wrapper even outside the
+project (unlike legacy run). Never refuses any existing file. External can
+replace ordinary files only outside the project. No mode bypasses input, alias
+or mutation protection. Tagged publication is limited to 64 MiB so it can be
+verified on repeat runs. --open requires a .txt output.
+Exit 0: complete success/plan; 2: invalid recipe or selection; 1: pre-save
+failure; 3: accepted partial (may be saved); 4: fully saved, post-action failed.
+Partial (3) takes precedence over post-action failure; check published in JSON.
+Clap parse errors use stderr, not JSON. Forced termination/Ctrl+C is not
+cooperative cancellation and can leave a temporary sibling.")]
 pub(crate) struct ContextArgs {
     #[arg(long, help_heading = "Paths")]
     config: Option<PathBuf>,
@@ -574,6 +586,7 @@ pub(crate) struct ResolvedSettings {
     pub presets: Vec<PresetCommand>,
     pub inputs: Vec<InputSnapshot>,
     pub absent_stores: Vec<PathBuf>,
+    pub config_path: Option<PathBuf>,
 }
 
 fn extension(ext: &str) -> Result<String, String> {
@@ -619,7 +632,16 @@ fn groups(
     checked_groups(inputs.read(path, explicit.is_none())?).map_err(|e| at(path, e))
 }
 
-fn resolve(mut args: ContextArgs, launch: &Path) -> Result<Invocation, String> {
+#[cfg(test)]
+fn resolve(args: ContextArgs, launch: &Path) -> Result<Invocation, String> {
+    resolve_with_report(args, launch, &mut Report::Text)
+}
+
+fn resolve_with_report(
+    mut args: ContextArgs,
+    launch: &Path,
+    report: &mut Report,
+) -> Result<Invocation, String> {
     args.normalize_cli_switches();
     args.raw.resolve_paths(launch)?;
     let mut inputs = Inputs::default();
@@ -632,6 +654,7 @@ fn resolve(mut args: ContextArgs, launch: &Path) -> Result<Invocation, String> {
     }
     let mut config_dir = launch.to_owned();
     let mut config = Raw::default();
+    let mut config_path = None;
     if let Some(path) = args.config {
         let path = absolute(launch, &path)?;
         let text = inputs.read(&path, false)?.expect("explicit input");
@@ -643,10 +666,12 @@ fn resolve(mut args: ContextArgs, launch: &Path) -> Result<Invocation, String> {
                 format!("invalid v1 TOML at byte {offset} (syntax, field or value)"),
             )
         })?;
+        *report = args.raw.report.or(config.report).unwrap_or(Report::Text);
         if config.version != Some(1) {
             return Err(at(&path, "required recipe version = 1"));
         }
         config_dir = path.parent().expect("absolute config").to_owned();
+        config_path = Some(path);
         config.resolve_paths(&config_dir)?;
     }
     let mut raw = config.overlay(args.raw);
@@ -804,6 +829,7 @@ fn resolve(mut args: ContextArgs, launch: &Path) -> Result<Invocation, String> {
         presets,
         inputs: inputs.files,
         absent_stores: inputs.absent_stores,
+        config_path,
     })))
 }
 
@@ -860,10 +886,12 @@ pub(crate) fn list_templates() {
 }
 
 pub(crate) fn run(args: ContextArgs) -> i32 {
-    match env::current_dir()
-        .map_err(|e| e.to_string())
-        .and_then(|launch| resolve(args, &launch))
-    {
+    let mut report = args.raw.report.unwrap_or(Report::Text);
+    let launch = match env::current_dir() {
+        Ok(path) => path,
+        Err(error) => return crate::context_delivery::failure(report, 1, error.to_string()),
+    };
+    match resolve_with_report(args, &launch, &mut report) {
         Ok(Invocation::ListGroups(groups)) => {
             println!(
                 "{}",
@@ -871,27 +899,8 @@ pub(crate) fn run(args: ContextArgs) -> i32 {
             );
             0
         }
-        Ok(Invocation::Generate(settings)) => {
-            use crate::context_selection::Error;
-            match crate::context_adapter::resolve(&settings, &Default::default()) {
-                Ok(_) => {
-                    eprintln!("Advanced context generation is not yet available (including dry-run). No output was written.");
-                    1
-                }
-                Err(Error::Validation(error)) => {
-                    eprintln!("Invalid context selection: {error}");
-                    2
-                }
-                Err(Error::Operational(error)) => {
-                    eprintln!("Context selection failed: {error}");
-                    1
-                }
-            }
-        }
-        Err(error) => {
-            eprintln!("Invalid context recipe: {error}");
-            2
-        }
+        Ok(Invocation::Generate(settings)) => crate::context_delivery::run(&settings),
+        Err(error) => crate::context_delivery::failure(report, 2, error),
     }
 }
 
@@ -964,7 +973,8 @@ pub(crate) mod tests {
         }
         let help = Cli::try_parse_from(["wrapper", "context", "--help"]).unwrap_err();
         assert_eq!(help.kind(), clap::error::ErrorKind::DisplayHelp);
-        assert!(help.to_string().contains("including dry-run"));
+        assert!(help.to_string().contains("Dry-run plans only"));
+        assert!(help.to_string().contains("explicit --format tagged"));
         assert!(matches!(
             Cli::try_parse_from(["wrapper", "list-templates"])
                 .unwrap()
@@ -1335,7 +1345,7 @@ detail_rule = ["src/a=b.rs=path-only"]
     }
 
     #[test]
-    fn runtime_explicitly_gates_dry_run_and_tagged_without_writing() {
+    fn runtime_rejects_empty_selection_for_dry_run_and_tagged() {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().to_str().unwrap();
         let output = tmp.path().join("out.txt");

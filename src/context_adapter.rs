@@ -3,14 +3,11 @@
 //! This adapter consumes the catalog-backed baseline and the shared search
 //! engine, then produces the same explicit selection and package options used
 //! by the generation engine. It deliberately does not render or publish.
-#![allow(dead_code)] // M2-B owns publication and the final CLI result contract.
 
 use crate::{
     catalog::{Entry, EntryKind, EntryState, Outcome},
-    catalog_policy::headless_matcher,
-    context::{
-        Cancellation, ContentRevision, Coverage, Detail, RelativeKey, Selection, SelectionPolicy,
-    },
+    catalog_policy::{headless_matcher, Reason},
+    context::{Cancellation, Coverage, Detail, RelativeKey, Selection, SelectionPolicy},
     context_cli::{
         self, DetailMode, Duplicates, ResolvedSettings, SearchAction, SearchCoverage, SearchScope,
         Summary,
@@ -189,7 +186,14 @@ fn prepare(
         mode,
         facts: Arc::new(CatalogFacts {
             rows: if matches!(mode, SummaryMode::Standard | SummaryMode::Detailed) {
-                baseline.entries.values().cloned().collect()
+                // A just-created in-project destination must not appear in
+                // the next package's inventory (or perturb its bytes).
+                baseline
+                    .entries
+                    .values()
+                    .filter(|row| row.reason != Reason::Artifact)
+                    .cloned()
+                    .collect()
             } else {
                 Vec::new()
             },
@@ -992,7 +996,8 @@ mod tests {
                     &"needle ".repeat(search::FILE_LIMIT / "needle ".len() + 1),
                 ),
                 ("keep.rs", "needle\n"),
-                (".gitignore", &"x".repeat(4097)),
+                ("blocked/.gitignore", &"x".repeat(4097)),
+                ("blocked/private.rs", "needle must not be searched\n"),
             ],
         );
         let settings = resolved(
@@ -1005,6 +1010,14 @@ mod tests {
         let result = &plan.search.queries[0].results;
         assert!(!result.discovery_complete);
         assert!(result.progress.skipped > 0);
+        assert!(!plan
+            .baseline
+            .entries
+            .contains_key(&key("blocked/private.rs")));
+        assert!(result
+            .rows
+            .iter()
+            .all(|row| row.key != key("blocked/private.rs")));
         assert!(result
             .diagnostics
             .iter()
@@ -1270,11 +1283,11 @@ mod tests {
     #[test]
     fn excerpt_union_rejects_ranges_from_different_source_revisions() {
         let left = Coverage::Excerpts {
-            revision: ContentRevision([1; 32]),
+            revision: crate::context::ContentRevision([1; 32]),
             lines: vec![source_span::range(1, 2)],
         };
         let right = Coverage::Excerpts {
-            revision: ContentRevision([2; 32]),
+            revision: crate::context::ContentRevision([2; 32]),
             lines: vec![source_span::range(3, 4)],
         };
         assert!(matches!(
@@ -1331,6 +1344,14 @@ mod tests {
             unmatched_globs: Vec::new(),
             selection: Vec::new(),
             destination: context_selection::DestinationEvidence::Absent,
+            publication: crate::publication::Destination::classify_headless(
+                &settings.root_chain,
+                &settings.output.requested,
+                crate::publication::Replacement::Verified,
+                &Cancellation::default(),
+            )
+            .unwrap(),
+            controls: Default::default(),
             artifacts: Default::default(),
         };
         let plan = prepare(&settings, baseline, &Cancellation::default()).unwrap();

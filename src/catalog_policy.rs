@@ -85,10 +85,34 @@ pub(crate) fn matcher<'a>(
     from: Option<PathBuf>,
     lines: impl IntoIterator<Item = &'a str>,
 ) -> (Option<Gitignore>, usize) {
+    compile_matcher(base, from, lines, false)
+}
+
+pub(crate) fn scoped_matcher<'a>(
+    base: &Path,
+    from: PathBuf,
+    lines: impl IntoIterator<Item = &'a str>,
+    headless: bool,
+) -> (Option<Gitignore>, usize) {
+    compile_matcher(base, Some(from), lines, headless)
+}
+
+fn compile_matcher<'a>(
+    base: &Path,
+    from: Option<PathBuf>,
+    lines: impl IntoIterator<Item = &'a str>,
+    strict: bool,
+) -> (Option<Gitignore>, usize) {
     let mut builder = GitignoreBuilder::new(base);
+    if strict {
+        builder.allow_unclosed_class(false);
+    }
     let mut errors = 0;
     for line in lines {
-        if line.len() > 4096 || builder.add_line(from.clone(), line).is_err() {
+        if line.len() > 4096
+            || (strict && line.contains('\0'))
+            || builder.add_line(from.clone(), line).is_err()
+        {
             errors += 1;
         }
     }

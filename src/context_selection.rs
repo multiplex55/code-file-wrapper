@@ -11,15 +11,9 @@ use crate::{
     context::{Cancellation, Coverage, RelativeKey, Selection},
     context_cli::{Overwrite, ResolvedSettings, Select},
     detection::DetectionReport,
-    file_ops::replaceable_wrapper,
-    publication::{self, DirectoryChain},
+    publication::{self, Destination, DirectoryChain, Replacement},
 };
-use std::{
-    collections::BTreeSet,
-    fs,
-    io::{self, Read},
-    path::Path,
-};
+use std::{collections::BTreeSet, io, path::Path};
 
 #[derive(Debug)]
 pub(crate) enum Error {
@@ -44,10 +38,11 @@ pub(crate) struct Baseline {
     pub unmatched_globs: Vec<String>,
     pub selection: Vec<Selection>,
     pub destination: DestinationEvidence,
+    pub publication: Destination,
+    pub controls: catalog::IgnoreControls,
     pub artifacts: Artifacts,
 }
 
-const DESTINATION_PROBE_LIMIT: u64 = 64 * 1024 * 1024;
 const MAX_REPORTED_DIAGNOSTICS: usize = 128;
 
 fn operational(path: &Path, err: io::Error) -> Error {
@@ -57,21 +52,10 @@ fn operational(path: &Path, err: io::Error) -> Error {
 fn destination(
     settings: &ResolvedSettings,
     cancel: &Cancellation,
-) -> Result<DestinationEvidence, Error> {
+) -> Result<(DestinationEvidence, Destination), Error> {
     let output = &settings.output;
     let path = &output.path;
     let invalid = |reason| Error::Validation(format!("{}: {reason}", path.display()));
-    if path.ancestors().any(protected)
-        || path.file_name().is_some_and(|name| {
-            name.as_encoded_bytes()
-                .get(..publication::TEMP_PREFIX.len())
-                .is_some_and(|prefix| {
-                    prefix.eq_ignore_ascii_case(publication::TEMP_PREFIX.as_bytes())
-                })
-        })
-    {
-        return Err(invalid("protected or reserved output path"));
-    }
     output.parent.check().map_err(|e| operational(path, e))?;
     let requested_parent = output.requested.parent().expect("resolved output parent");
     let parent = DirectoryChain::capture(requested_parent).map_err(|e| operational(path, e))?;
@@ -84,93 +68,43 @@ fn destination(
             path.display()
         ))
     };
-    let mut file = match (publication::open_file(path), output.existing) {
-        (Err(e), None) if e.kind() == io::ErrorKind::NotFound => {
-            return Ok(DestinationEvidence::Absent)
-        }
-        (Ok(file), Some(stamp))
-            if publication::inspect(&file).map_err(|e| operational(path, e))? == stamp =>
-        {
-            file
-        }
-        _ => return Err(changed()),
-    };
-    let stamp = output.existing.expect("existing output");
-    let resolved_path = path.canonicalize().map_err(|e| operational(path, e))?;
-    if resolved_path.ancestors().any(protected) {
-        return Err(invalid("output resolves to a protected path"));
-    }
-    if stamp.links != 1
-        || settings
-            .inputs
-            .iter()
-            .any(|input| input.stamp.identity == stamp.identity)
-    {
-        return Err(invalid(
-            "output aliases a recipe, instruction, store or another file",
-        ));
-    }
-    if settings.options.overwrite == Overwrite::Never {
-        return Err(invalid("output already exists (--overwrite never)"));
-    }
-    // The existing file has one link, but its containing directory could have
-    // another spelling. Compare directory identities, not string prefixes.
-    let mut in_root = false;
-    for dir in path.parent().expect("resolved output parent").ancestors() {
-        if DirectoryChain::capture(dir)
-            .map_err(|e| operational(path, e))?
-            .leaf()
-            == settings.root_chain.leaf()
-        {
-            in_root = true;
-            break;
-        }
-    }
-    let verified = (|| -> io::Result<bool> {
-        let mut bytes = Vec::new();
-        let mut first = [0];
-        if file.read(&mut first)? == 0 || !matches!(first[0], b'<' | b'*') {
-            return Ok(false);
-        }
-        if stamp.size > DESTINATION_PROBE_LIMIT {
-            return Err(io::Error::other(
-                "existing wrapper candidate exceeds the bounded classification limit",
-            ));
-        }
-        bytes.push(first[0]);
-        publication::read_chunks(
-            (&mut file).take(DESTINATION_PROBE_LIMIT),
-            cancel,
-            None,
-            |chunk| bytes.extend_from_slice(chunk),
-        )?;
-        if bytes.len() as u64 != stamp.size {
-            return Err(io::Error::other(
-                "output size changed during classification",
-            ));
-        }
-        Ok(replaceable_wrapper(&bytes))
-    })()
-    .map_err(|e| operational(path, e))?;
-    output.parent.check().map_err(|e| operational(path, e))?;
-    parent.check().map_err(|e| operational(path, e))?;
-    if publication::inspect(&file).map_err(|e| operational(path, e))? != stamp
-        || publication::open_file(path)
-            .and_then(|file| publication::inspect(&file))
-            .map_err(|e| operational(path, e))?
-            != stamp
+    let current = publication::open_file(path).and_then(|file| publication::inspect(&file));
+    if !matches!((&current, output.existing), (Ok(stamp), Some(old)) if *stamp == old)
+        && !matches!((&current, output.existing), (Err(e), None) if e.kind() == io::ErrorKind::NotFound)
     {
         return Err(changed());
     }
-    if verified {
-        Ok(DestinationEvidence::ExistingWrapper)
-    } else if !in_root && settings.options.overwrite == Overwrite::External {
-        Ok(DestinationEvidence::ExistingExternalOrdinary)
-    } else {
-        Err(invalid(
-            "existing output is not a replaceable wrapper; choose a new output path",
-        ))
+    let policy = match settings.options.overwrite {
+        Overwrite::Verified => Replacement::Verified,
+        Overwrite::Never => Replacement::Never,
+        Overwrite::External => Replacement::External,
+    };
+    let destination =
+        Destination::classify_headless(&settings.root_chain, &output.requested, policy, cancel)
+            .map_err(|e| match e.kind() {
+                io::ErrorKind::InvalidInput => {
+                    Error::Validation(format!("{}: {e}", path.display()))
+                }
+                _ => operational(path, e),
+            })?;
+    if destination.parent_identity() != output.parent.leaf()
+        || destination.existing_stamp() != output.existing
+    {
+        return Err(changed());
     }
+    for input in &settings.inputs {
+        destination
+            .check_source(input.stamp)
+            .map_err(|_| invalid("output aliases an auxiliary input"))?;
+    }
+    let evidence = if output.existing.is_none() {
+        DestinationEvidence::Absent
+    } else if destination.verified() {
+        DestinationEvidence::ExistingWrapper
+    } else {
+        DestinationEvidence::ExistingExternalOrdinary
+    };
+    Ok((evidence, destination))
 }
 
 pub(crate) fn resolve(
@@ -215,7 +149,7 @@ fn resolve_with_hook(
         .collect::<Result<Vec<_>, _>>()?;
     let excludes = headless_matcher(&settings.root, options.exclude.iter().map(String::as_str))
         .map_err(Error::Validation)?;
-    let destination = destination(settings, cancel)?;
+    let (destination, publication) = destination(settings, cancel)?;
     let mut paths = vec![settings.output.path.clone()];
     let mut identities = settings
         .output
@@ -264,6 +198,7 @@ fn resolve_with_hook(
     let mut root = None;
     let mut entries = Entries::new();
     let mut diagnostics = Vec::new();
+    let mut controls = catalog::IgnoreControls::default();
     let update = catalog::scan_headless(
         &request,
         cancel,
@@ -290,6 +225,7 @@ fn resolve_with_hook(
         hook,
         artifacts.clone(),
         excludes,
+        &mut controls,
     );
     let ScanUpdate::Finished {
         outcome,
@@ -373,6 +309,8 @@ fn resolve_with_hook(
         unmatched_globs,
         selection,
         destination,
+        publication,
+        controls,
         artifacts,
     })
 }
@@ -448,6 +386,7 @@ mod tests {
         context_cli::tests::{failure, resolved},
         file_ops::FOOTER,
     };
+    use std::fs;
 
     fn select(root: &Path, flags: &[&str]) -> Result<Baseline, Error> {
         let mut args = vec!["--dir", "."];
@@ -753,12 +692,16 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         write(root, "keep.rs", "fn keep() {}");
-        write(root, ".gitignore", &"a".repeat(4097));
+        write(root, "blocked/.gitignore", &"a".repeat(4097));
+        write(root, "blocked/private.rs", "synthetic fixture");
         write(root, "node_modules/skip.rs", "fixture");
         // Auto can recommend .gitignore as configuration. Narrow selection
         // without disabling discovery of its malformed rule.
         let baseline = select(root, &["--ext", "rs"]).unwrap();
         assert_eq!(keys(&baseline), ["keep.rs"]);
+        assert!(!baseline
+            .entries
+            .contains_key(&RelativeKey::new(Path::new("blocked/private.rs")).unwrap()));
         assert_eq!(baseline.outcome, Outcome::Partial);
         assert_eq!(baseline.counts.pruned_directories, 1);
         assert_eq!(baseline.counts.diagnostics, 1);

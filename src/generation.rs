@@ -68,6 +68,8 @@ pub(crate) struct ExportPlan {
     include_instructions: bool,
     package: Option<PackageOptions>,
     preview_budget: Option<PreviewBudget>,
+    headless_rows: Option<crate::catalog::Entries>,
+    search_revisions: BTreeMap<RelativeKey, Fingerprint>,
 }
 
 #[derive(Debug, Clone)]
@@ -99,7 +101,7 @@ pub(crate) fn prepare_plan(
     cancel: &Cancellation,
     progress: impl FnMut(Progress),
 ) -> io::Result<ExportPlan> {
-    prepare_plan_with_budget(request, cancel, progress, None)
+    prepare_plan_with_budget(request, cancel, progress, None, None)
 }
 
 fn prepare_plan_with_budget(
@@ -107,6 +109,7 @@ fn prepare_plan_with_budget(
     cancel: &Cancellation,
     mut progress: impl FnMut(Progress),
     preview_budget: Option<PreviewBudget>,
+    destination: Option<Destination>,
 ) -> io::Result<ExportPlan> {
     cancel.check()?;
     let root = request.root_dir.canonicalize().map_err(|err| {
@@ -126,11 +129,14 @@ fn prepare_plan_with_budget(
         ));
     }
     let root_chain = DirectoryChain::capture(&root)?;
-    let destination = Destination::classify(
-        &root_chain,
-        &request.output_path,
-        preview_budget.as_ref().map(|b| (cancel, b)),
-    )?;
+    let destination = match destination {
+        Some(destination) => destination,
+        None => Destination::classify(
+            &root_chain,
+            &request.output_path,
+            preview_budget.as_ref().map(|b| (cancel, b)),
+        )?,
+    };
     let mut entries = BTreeMap::new();
     let mut annotate_original_lines = false;
     let legacy_recursive = match &request.selection {
@@ -257,6 +263,8 @@ fn prepare_plan_with_budget(
         include_instructions,
         package: None,
         preview_budget,
+        headless_rows: None,
+        search_revisions: BTreeMap::new(),
     })
 }
 
@@ -287,6 +295,7 @@ pub(crate) struct PackageDetail {
     pub package_bytes: usize,
     pub package_hash: Fingerprint,
     pub manifest_evidence_capped: bool,
+    pub incomplete_manifests: usize,
 }
 
 /// Generates tagged output for a request without displaying GUI dialogs.
@@ -367,7 +376,7 @@ fn prepare_bound(
     package: Option<PackageOptions>,
     preview_budget: Option<PreviewBudget>,
 ) -> io::Result<ExportPlan> {
-    let mut plan = prepare_plan_with_budget(request, cancel, progress, preview_budget)?;
+    let mut plan = prepare_plan_with_budget(request, cancel, progress, preview_budget, None)?;
     if expected_root.is_some_and(|id| id != plan.root_chain.leaf()) {
         return Err(Error::other(
             "project directory changed; reload it before exporting",
@@ -378,6 +387,43 @@ fn prepare_bound(
     }
     plan.package = package;
     Ok(plan)
+}
+
+pub(crate) fn prepare_headless_plan(
+    request: &TagGenerationRequest,
+    cancel: &Cancellation,
+    expected_root: crate::publication::Identity,
+    package: PackageOptions,
+    destination: Destination,
+    rows: crate::catalog::Entries,
+    search_revisions: BTreeMap<RelativeKey, Fingerprint>,
+) -> io::Result<ExportPlan> {
+    let mut plan = prepare_plan_with_budget(request, cancel, |_| {}, None, Some(destination))?;
+    if plan.root_chain.leaf() != expected_root {
+        return Err(Error::other("project root changed; retry"));
+    }
+    plan.output_path = plan.destination.path().to_owned();
+    plan.package = Some(package);
+    plan.headless_rows = Some(rows);
+    plan.search_revisions = search_revisions;
+    Ok(plan)
+}
+
+pub(crate) fn publish_headless_plan(
+    plan: ExportPlan,
+    cancel: &Cancellation,
+    progress: impl FnMut(Progress),
+    accept_render: impl FnOnce(&PackageDetail, &WriteFolderTagsSummary) -> io::Result<()>,
+    check_inputs: impl FnOnce() -> io::Result<()>,
+) -> io::Result<GenerationSummary> {
+    publish_plan_checked(
+        plan,
+        cancel,
+        progress,
+        |_| Ok(()),
+        accept_render,
+        check_inputs,
+    )
 }
 
 /// GUI and CLI share the same planner and publication path. A GUI snapshot
@@ -421,6 +467,7 @@ enum Boundary {
     Finalize,
     Publish,
     VerifyTemporary,
+    VerifyDestination,
     Committed,
 }
 
@@ -444,17 +491,29 @@ impl<W: Write> Write for HashingWriter<W> {
 fn publish_plan(
     plan: ExportPlan,
     cancel: &Cancellation,
+    progress: impl FnMut(Progress),
+    boundary: impl FnMut(Boundary) -> io::Result<()>,
+) -> io::Result<GenerationSummary> {
+    publish_plan_checked(plan, cancel, progress, boundary, |_, _| Ok(()), || Ok(()))
+}
+
+fn publish_plan_checked(
+    plan: ExportPlan,
+    cancel: &Cancellation,
     mut progress: impl FnMut(Progress),
     mut boundary: impl FnMut(Boundary) -> io::Result<()>,
+    accept_render: impl FnOnce(&PackageDetail, &WriteFolderTagsSummary) -> io::Result<()>,
+    check_inputs: impl FnOnce() -> io::Result<()>,
 ) -> io::Result<GenerationSummary> {
     cancel.check()?;
-    let mut temporary = plan.destination.temporary()?;
+    let mut temporary = plan.destination.temporary(cancel)?;
     let (rendered, expected_bytes) = {
         let mut writer = HashingWriter {
             sink: BufWriter::new(temporary.file_mut()),
             hash: Sha256::new(),
         };
         let rendered = render_plan(&plan, &mut writer, cancel, &mut progress)?;
+        accept_render(&rendered.detail, &rendered.counts)?;
         boundary(Boundary::Write)?;
         writer.flush()?;
         (rendered, writer.hash.finalize().into())
@@ -462,17 +521,79 @@ fn publish_plan(
     boundary(Boundary::Finalize)?;
     temporary.file().sync_all()?;
     let finalized = inspect(temporary.file())?;
+    if plan.headless_rows.is_some() {
+        use std::io::Seek;
+        if finalized.size > crate::publication::WRAPPER_REPLACEMENT_LIMIT {
+            return Err(Error::other(
+                "tagged output exceeds the 64 MiB replacement limit",
+            ));
+        }
+        let mut bytes = Vec::new();
+        temporary.file_mut().rewind()?;
+        read_chunks(
+            temporary
+                .file_mut()
+                .take(crate::publication::WRAPPER_REPLACEMENT_LIMIT + 1),
+            cancel,
+            None,
+            |chunk| bytes.extend_from_slice(chunk),
+        )?;
+        if bytes.len() as u64 != finalized.size
+            || fingerprint_checked(bytes.as_slice(), cancel, None)? != expected_bytes
+        {
+            return Err(Error::other(
+                "temporary export changed during tagged validation",
+            ));
+        }
+        if !crate::file_ops::replaceable_wrapper(&bytes) {
+            return Err(Error::other("tagged output cannot be safely recognized"));
+        }
+    }
     progress(Progress::Publishing);
     boundary(Boundary::Publish)?;
-    verify_sources(&plan, &rendered, cancel)?;
+    let headless = plan.headless_rows.is_some();
+    if !headless {
+        verify_sources(&plan, &rendered, cancel)?;
+    }
     let counts = rendered.counts;
+    let sources = if headless {
+        rendered
+            .sources
+            .into_iter()
+            .map(|(key, stamp, digest)| (key.clone(), stamp, digest))
+            .collect::<Vec<_>>()
+    } else {
+        Vec::new()
+    };
     let mut detail = rendered.detail;
     detail.package_hash = expected_bytes;
-    let published_artifact =
-        plan.destination
-            .publish(temporary, finalized, expected_bytes, cancel, || {
-                boundary(Boundary::VerifyTemporary)
-            })?;
+    let published_artifact = plan.destination.publish_checked(
+        temporary,
+        finalized,
+        expected_bytes,
+        cancel,
+        |chunk| {
+            boundary(match chunk {
+                crate::publication::VerificationChunk::Temporary => Boundary::VerifyTemporary,
+                crate::publication::VerificationChunk::Destination => Boundary::VerifyDestination,
+            })
+        },
+        || {
+            if headless {
+                verify_source_revisions(
+                    &plan.root_chain,
+                    &plan.root,
+                    sources
+                        .iter()
+                        .map(|(key, stamp, digest)| (key, *stamp, *digest)),
+                    None,
+                    cancel,
+                )?;
+                check_inputs()?;
+            }
+            Ok(())
+        },
+    )?;
     // The publication syscall is the commit point, not the caller's next poll.
     let _ = boundary(Boundary::Committed);
     Ok(GenerationSummary {
@@ -491,17 +612,57 @@ pub(crate) fn verify_sources(
     rendered: &Rendered<'_>,
     cancel: &Cancellation,
 ) -> io::Result<()> {
-    plan.root_chain.check()?;
-    for (key, stamp, digest) in &rendered.sources {
+    verify_source_revisions(
+        &plan.root_chain,
+        &plan.root,
+        rendered.sources.iter().copied(),
+        plan.preview_budget.as_ref(),
+        cancel,
+    )
+}
+
+fn verify_source_revisions<'a>(
+    chain: &DirectoryChain,
+    root: &std::path::Path,
+    sources: impl IntoIterator<Item = (&'a RelativeKey, Stamp, Fingerprint)>,
+    budget: Option<&PreviewBudget>,
+    cancel: &Cancellation,
+) -> io::Result<()> {
+    chain.check()?;
+    for (key, stamp, digest) in sources {
         cancel.check()?;
-        let mut file = plan.root_chain.open_source(&plan.root, key)?;
-        if inspect(&file)? != *stamp
-            || fingerprint_checked(&mut file, cancel, plan.preview_budget.as_ref())? != *digest
-            || inspect(&file)? != *stamp
-            || inspect(&plan.root_chain.open_source(&plan.root, key)?)? != *stamp
+        let mut file = chain.open_source(root, key)?;
+        if inspect(&file)? != stamp
+            || fingerprint_checked(&mut file, cancel, budget)? != digest
+            || inspect(&file)? != stamp
+            || inspect(&chain.open_source(root, key)?)? != stamp
         {
             return Err(Error::other(format!(
                 "source {:?} changed; refresh and retry",
+                key.as_path()
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn check_catalog_source(plan: &ExportPlan, key: &RelativeKey, stamp: Stamp) -> io::Result<()> {
+    if let Some(rows) = &plan.headless_rows {
+        let unchanged = rows.get(key).is_some_and(|row| {
+            row.state == crate::catalog::EntryState::Admitted
+                && row.identity == Some(stamp.identity)
+                && row.bytes == Some(stamp.size)
+                && row.modified == Some(stamp.modified)
+        });
+        if !unchanged
+            || stamp.links != 1
+            || key
+                .as_path()
+                .ancestors()
+                .any(crate::catalog_policy::protected)
+        {
+            return Err(Error::other(format!(
+                "source {:?} changed or is unsafe; retry",
                 key.as_path()
             )));
         }
@@ -514,6 +675,23 @@ pub(crate) struct Rendered<'a> {
     pub(crate) counts: WriteFolderTagsSummary,
     sources: Vec<(&'a RelativeKey, Stamp, Fingerprint)>,
     pub(crate) detail: PackageDetail,
+}
+
+#[derive(Debug)]
+struct InvalidDuplicatePreference(String);
+
+impl std::fmt::Display for InvalidDuplicatePreference {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for InvalidDuplicatePreference {}
+
+pub(crate) fn invalid_duplicate_preference(error: &io::Error) -> bool {
+    error
+        .get_ref()
+        .is_some_and(|cause| cause.is::<InvalidDuplicatePreference>())
 }
 
 fn excerpt_error(key: &RelativeKey, cause: impl std::fmt::Display) -> Error {
@@ -607,10 +785,10 @@ pub(crate) fn render_plan<'a>(
             {
                 return Err(Error::new(
                     ErrorKind::InvalidInput,
-                    format!(
+                    InvalidDuplicatePreference(format!(
                         "preferred duplicate representative {} is not equivalent to another selected representation",
                         crate::project_summary::path(key)
-                    ),
+                    )),
                 ));
             }
         }
@@ -712,6 +890,7 @@ fn render_pass<'a>(
         let mut file = match plan.root_chain.open_source(&plan.root, key) {
             Ok(file) => file,
             Err(err) if excerpt => return Err(excerpt_error(key, err)),
+            Err(err) if plan.headless_rows.is_some() => return Err(err),
             Err(err) if err.kind() != ErrorKind::InvalidInput => {
                 counts.files_skipped += 1;
                 record_skip(&mut detail, key, "source unavailable or read failed");
@@ -721,6 +900,7 @@ fn render_pass<'a>(
             Err(err) => return Err(err),
         };
         let stamp = inspect(&file)?;
+        check_catalog_source(plan, key, stamp)?;
         if excerpt
             && (stamp.links != 1
                 || key
@@ -750,6 +930,9 @@ fn render_pass<'a>(
             read_chunks(&mut file, cancel, budget, &mut append)
         }
         .and_then(|()| {
+            if plan.headless_rows.is_some() && contents.contains(&0) {
+                return Err(Error::new(ErrorKind::InvalidData, "binary NUL byte"));
+            }
             String::from_utf8(contents).map_err(|error| Error::new(ErrorKind::InvalidData, error))
         });
         if inspect(&file)? != stamp
@@ -768,6 +951,12 @@ fn render_pass<'a>(
                 {
                     return Err(err);
                 }
+                if plan.search_revisions.contains_key(key) && !excerpt {
+                    return Err(Error::other(format!(
+                        "search source {:?} can no longer be verified: {err}",
+                        key.as_path()
+                    )));
+                }
                 if excerpt {
                     return Err(excerpt_error(key, err));
                 }
@@ -777,6 +966,7 @@ fn render_pass<'a>(
                     &mut detail,
                     key,
                     if err.kind() == ErrorKind::InvalidData {
+                        // Tagged v1 recognizers validate this exact reason.
                         "unsupported encoding"
                     } else {
                         "read failure"
@@ -787,6 +977,12 @@ fn render_pass<'a>(
             }
         };
         if verified_wrapper(contents.as_bytes()) {
+            if plan.headless_rows.is_some() {
+                return Err(Error::other(format!(
+                    "source {:?} is now a wrapper artifact",
+                    key.as_path()
+                )));
+            }
             if excerpt {
                 return Err(excerpt_error(key, "source is a wrapper artifact"));
             }
@@ -794,6 +990,16 @@ fn render_pass<'a>(
             continue;
         }
         let digest = fingerprint_checked(contents.as_bytes(), cancel, None)?;
+        if plan
+            .search_revisions
+            .get(key)
+            .is_some_and(|expected| *expected != digest)
+        {
+            return Err(Error::other(format!(
+                "search source {:?} changed before rendering",
+                key.as_path()
+            )));
+        }
         if let Coverage::Excerpts { revision, .. } = &representation.coverage {
             if contents.len() > crate::search::RETRY_LIMIT
                 || contents.contains('\0')
@@ -887,7 +1093,9 @@ fn render_pass<'a>(
             detail.files.insert(key.clone(), file.stats);
             rendered.as_ref()
         };
-        if plan.destination.is_in_root() && !unambiguous_frame(tag, body) {
+        if (plan.destination.is_in_root() || plan.headless_rows.is_some())
+            && !unambiguous_frame(tag, body)
+        {
             return Err(Error::new(
                 ErrorKind::InvalidInput,
                 format!(
@@ -936,17 +1144,28 @@ fn render_pass<'a>(
                 };
                 cancel.check()?;
                 let declarations = match read_manifest(plan, &row.key, name, &mut sources, cancel) {
-                    Ok(declarations) => declarations,
+                    Ok(declarations) => {
+                        detail.incomplete_manifests += usize::from(!declarations.complete);
+                        declarations.lines
+                    }
                     Err(error)
                         if error.kind() == ErrorKind::Interrupted
                             || (budget.is_some() && error.kind() == ErrorKind::FileTooLarge) =>
                     {
                         return Err(error)
                     }
-                    Err(_) => vec![
-                        "Dependency declarations unavailable (unreadable, changed or oversized)"
-                            .into(),
-                    ],
+                    Err(error) => {
+                        if plan.headless_rows.is_some()
+                            && !matches!(
+                                error.kind(),
+                                ErrorKind::InvalidData | ErrorKind::FileTooLarge
+                            )
+                        {
+                            return Err(error);
+                        }
+                        detail.incomplete_manifests += 1;
+                        vec!["Dependency declarations unavailable (unreadable, changed or oversized)".into()]
+                    }
                 };
                 manifests.insert(row.key.clone(), declarations);
             }
@@ -984,10 +1203,11 @@ fn read_manifest<'a>(
     name: &str,
     sources: &mut Vec<(&'a RelativeKey, Stamp, Fingerprint)>,
     cancel: &Cancellation,
-) -> io::Result<Vec<String>> {
+) -> io::Result<crate::project_summary::Declarations> {
     cancel.check()?;
     let mut file = plan.root_chain.open_source(&plan.root, key)?;
     let stamp = inspect(&file)?;
+    check_catalog_source(plan, key, stamp)?;
     if stamp.links != 1
         || key
             .as_path()
@@ -1005,16 +1225,24 @@ fn read_manifest<'a>(
         plan.preview_budget.as_ref(),
         |chunk| bytes.extend_from_slice(chunk),
     )?;
-    let text =
-        String::from_utf8(bytes).map_err(|error| Error::new(ErrorKind::InvalidData, error))?;
-    if text.len() > limit
-        || inspect(&file)? != stamp
-        || inspect(&plan.root_chain.open_source(&plan.root, key)?)? != stamp
-        || verified_wrapper(text.as_bytes())
+    if inspect(&file)? != stamp || inspect(&plan.root_chain.open_source(&plan.root, key)?)? != stamp
     {
-        return Err(Error::other(
-            "manifest is oversized, changed or a wrapper artifact",
+        return Err(Error::other("manifest changed while reading"));
+    }
+    if bytes.len() > limit {
+        return Err(Error::new(
+            if plan.headless_rows.is_some() {
+                ErrorKind::FileTooLarge
+            } else {
+                ErrorKind::Other
+            },
+            "manifest exceeds limit",
         ));
+    }
+    let text = String::from_utf8(bytes)
+        .map_err(|_| Error::new(ErrorKind::InvalidData, "manifest is not UTF-8"))?;
+    if verified_wrapper(text.as_bytes()) {
+        return Err(Error::other("manifest is a wrapper artifact"));
     }
     sources.push((key, stamp, fingerprint(text.as_bytes())?));
     Ok(crate::project_summary::declarations(name, &text))
@@ -1047,6 +1275,146 @@ mod tests {
     use crate::context::{ContentRevision, OriginalLines, Selection};
     use std::fs;
     use tempfile::tempdir;
+
+    #[test]
+    fn headless_commit_revalidates_live_inputs_and_keeps_previous_bytes() -> io::Result<()> {
+        for change in [
+            "write",
+            "cancel",
+            "source",
+            "source link",
+            "ignore",
+            "ignore appears during destination hash",
+            "ignore changes during destination hash",
+            "recipe",
+            "destination",
+        ] {
+            let temp = tempdir()?;
+            let launch = temp.path();
+            let root = launch.join("project");
+            fs::create_dir(&root)?;
+            let source = root.join("actual.rs");
+            fs::write(&source, "fn original() {}\n")?;
+            let ignore = root.join(".gitignore");
+            if change == "ignore changes during destination hash" {
+                fs::write(&ignore, "unused.rs\n")?;
+            }
+            let recipe = launch.join("config.toml");
+            fs::write(&recipe, "version=1\n# before\n")?;
+            let output = launch.join("export.txt");
+            fs::write(&output, FOOTER)?;
+            let settings = crate::context_cli::tests::resolved(
+                &[
+                    "--dir",
+                    "project",
+                    "--output",
+                    "export.txt",
+                    "--config",
+                    "config.toml",
+                    "--format",
+                    "tagged",
+                    "--allow-partial",
+                    // Exercise the control guard, not the rendered-source
+                    // guard: .gitignore is active but not a selected body.
+                    "--ext",
+                    "rs",
+                ],
+                launch,
+            );
+            let cancel = Cancellation::default();
+            let prepared = crate::context_adapter::resolve(&settings, &cancel).unwrap();
+            let baseline = prepared.baseline;
+            let request = TagGenerationRequest {
+                selection: prepared.selection,
+                ..request(root.clone(), output.clone())
+            };
+            let plan = prepare_headless_plan(
+                &request,
+                &cancel,
+                baseline.root.identity,
+                prepared.package,
+                baseline.publication,
+                baseline.entries,
+                BTreeMap::new(),
+            )?;
+            let result = publish_plan_checked(
+                plan,
+                &cancel,
+                |_| {},
+                |step| {
+                    if change == "write" && step == Boundary::Write {
+                        return Err(Error::other("synthetic writer failure"));
+                    }
+                    if step == Boundary::VerifyTemporary {
+                        match change {
+                            "cancel" => cancel.cancel(),
+                            "source" => {
+                                let modified = fs::metadata(&source)?.modified()?;
+                                fs::write(&source, "fn modified() {}\n")?;
+                                fs::OpenOptions::new()
+                                    .write(true)
+                                    .open(&source)?
+                                    .set_modified(modified)?;
+                            }
+                            "source link" => fs::hard_link(&source, launch.join("new-alias.rs"))?,
+                            "ignore" => fs::write(root.join(".gitignore"), "actual.rs\n")?,
+                            "recipe" => fs::write(&recipe, "version=1\n# after\n")?,
+                            "destination" => fs::write(&output, "external writer change")?,
+                            _ => {}
+                        }
+                    }
+                    if step == Boundary::VerifyDestination {
+                        match change {
+                            "ignore appears during destination hash" => {
+                                fs::write(&ignore, "actual.rs\n")?
+                            }
+                            "ignore changes during destination hash" => {
+                                let modified = fs::metadata(&ignore)?.modified()?;
+                                fs::write(&ignore, "actual.rs\n")?;
+                                fs::OpenOptions::new()
+                                    .write(true)
+                                    .open(&ignore)?
+                                    .set_modified(modified)?;
+                            }
+                            _ => {}
+                        }
+                    }
+                    Ok(())
+                },
+                |_, _| Ok(()),
+                || crate::context_delivery::check_live(&settings, &baseline.controls, &cancel),
+            );
+            let error = result.expect_err(change);
+            assert!(
+                error.to_string().contains(match change {
+                    "write" => "synthetic writer",
+                    "cancel" => "cancel",
+                    "source" | "source link" => "changed",
+                    "ignore"
+                    | "ignore appears during destination hash"
+                    | "ignore changes during destination hash" => "Git ignore control",
+                    "recipe" => "auxiliary input",
+                    "destination" => "output changed",
+                    _ => unreachable!(),
+                }),
+                "{change}: {error}"
+            );
+            assert_eq!(
+                fs::read_to_string(&output)?,
+                if change == "destination" {
+                    "external writer change"
+                } else {
+                    FOOTER
+                }
+            );
+            assert!(!launch.read_dir()?.any(|entry| entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with(TEMP_PREFIX)));
+        }
+        Ok(())
+    }
 
     fn request(root_dir: PathBuf, output_path: PathBuf) -> TagGenerationRequest {
         TagGenerationRequest {
