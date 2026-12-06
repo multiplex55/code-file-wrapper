@@ -24,6 +24,7 @@ mod generation;
 mod gui;
 mod presets;
 mod profiles;
+mod publication;
 mod utils;
 
 use crate::cli::{build_run_request, Cli, Command};
@@ -139,6 +140,10 @@ fn run_built_request(built: crate::cli::BuiltRunRequest) -> ! {
         }
     };
 
+    if let Some(message) = clipboard_warning(&summary) {
+        eprintln!("{message}");
+        std::process::exit(1);
+    }
     if open_after {
         open_output_file(&summary);
     }
@@ -204,6 +209,15 @@ fn run_gui_flow() {
         }
     };
 
+    if let Some(message) = clipboard_warning(&summary) {
+        eprintln!("{message}");
+        MessageDialog::new()
+            .set_title("Output saved; clipboard copy failed")
+            .set_description(&message)
+            .set_level(MessageLevel::Warning)
+            .show();
+        std::process::exit(1);
+    }
     if open_after {
         let result = MessageDialog::new()
             .set_title("Open Output File?")
@@ -251,11 +265,17 @@ fn list_file_types() {
 fn print_cli_summary(summary: &GenerationSummary, extensions_used: &[String]) {
     println!("✅ Generation complete.");
     println!("Output path: {}", summary.output_path.display());
-    println!("Files included: {}", summary.files_written);
-    println!("Files skipped: {}", summary.files_skipped);
-    println!("Non-UTF8 files skipped: {}", summary.skipped_non_utf8_files);
-    if summary.skipped_non_utf8_paths > 0 {
-        println!("Non-UTF8 paths skipped: {}", summary.skipped_non_utf8_paths);
+    println!("Files included: {}", summary.counts.files_written);
+    println!("Files skipped: {}", summary.counts.files_skipped);
+    println!(
+        "Non-UTF8 files skipped: {}",
+        summary.counts.skipped_non_utf8_files
+    );
+    if summary.counts.skipped_non_utf8_paths > 0 {
+        println!(
+            "Non-UTF8 paths skipped: {}",
+            summary.counts.skipped_non_utf8_paths
+        );
     }
     println!("Recursive: {}", summary.recursive);
     println!("Extensions used: {}", extensions_used.join(", "));
@@ -266,7 +286,37 @@ fn open_output_file(summary: &GenerationSummary) {
         .arg(&summary.output_path)
         .spawn()
     {
-        eprintln!("❌ ERROR: Failed to open output file: {}", e);
+        eprintln!(
+            "Output saved to {:?}, but opening it failed: {e}",
+            summary.output_path
+        );
+    }
+}
+
+fn clipboard_warning(summary: &GenerationSummary) -> Option<String> {
+    match &summary.clipboard {
+        context::SecondaryStatus::Failed(err) => Some(format!(
+            "Output saved to {:?}, but clipboard copy failed: {err}",
+            summary.output_path
+        )),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn clipboard_failure_diagnostic_reports_saved_artifact() {
+        let result = super::GenerationSummary {
+            output_path: super::PathBuf::from("saved.txt"),
+            counts: Default::default(),
+            recursive: false,
+            clipboard: crate::context::SecondaryStatus::Failed("synthetic error".into()),
+        };
+        assert_eq!(
+            super::clipboard_warning(&result).as_deref(),
+            Some("Output saved to \"saved.txt\", but clipboard copy failed: synthetic error")
+        );
     }
 }
 

@@ -1,16 +1,15 @@
 //! Filesystem source selection and the legacy native-path output format.
 
 use crate::context::{Cancellation, RelativeKey};
-use crate::generation::ExportPlan;
-use std::fs::{read_dir, symlink_metadata, File, Metadata};
-use std::io::{self, Error, ErrorKind, Write};
+use std::fs::{read_dir, symlink_metadata, Metadata};
+use std::io::{self, Error, ErrorKind};
 use std::path::{Component, Path, PathBuf};
 
 pub(crate) fn is_git_component(component: Component<'_>) -> bool {
     matches!(component, Component::Normal(name) if name.as_encoded_bytes().eq_ignore_ascii_case(b".git"))
 }
 
-fn is_link(metadata: &Metadata) -> bool {
+pub(crate) fn is_link(metadata: &Metadata) -> bool {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
@@ -88,7 +87,9 @@ pub(crate) fn discover_legacy(
             let entry = entry?;
             let name = entry.file_name();
             let name_bytes = name.as_encoded_bytes();
-            if name_bytes.eq_ignore_ascii_case(b".git") {
+            if name_bytes.eq_ignore_ascii_case(b".git")
+                || name_bytes.starts_with(crate::publication::TEMP_PREFIX.as_bytes())
+            {
                 continue;
             }
             let path = entry.path();
@@ -138,75 +139,66 @@ pub struct WriteFolderTagsSummary {
     pub skipped_non_utf8_paths: usize,
 }
 
-/// Writes a frozen legacy plan using the existing truncate-first writer.
-///
-/// # Output Format
-/// Each file is wrapped in tags representing its relative path:
-/// ```xml
-/// <src\main.rs>
-/// // file contents here...
-/// </src\main.rs>
-/// ```
-///
-/// # Footer
-/// After all files are written, an instructional block is appended to the file that:
-/// - Explains the output format and purpose.
-/// - Instructs users to carefully review appended command blocks.
-/// - Prepares the result for downstream AI-assisted editing or transformation.
-///
-/// # Behavior
-/// - All matching files are assumed to be UTF-8.
-/// - Files with unreadable contents (non-UTF8 or access errors) are skipped with a warning to `stderr`.
-/// - Uses native path separators; the historical footer wording is retained verbatim.
-///
-/// # Errors
-/// Returns `Err(std::io::Error)` if:
-/// - The plan is explicit, not legacy.
-/// - The output file cannot be created or written.
-pub(crate) fn write_legacy_plan(plan: &ExportPlan) -> io::Result<WriteFolderTagsSummary> {
-    if plan.legacy_recursive().is_none() {
-        return Err(Error::new(
-            ErrorKind::Unsupported,
-            "legacy writer requires a legacy plan",
-        ));
-    }
-    let mut output = File::create(plan.output())?;
-    let mut summary = WriteFolderTagsSummary::default();
+pub(crate) const FOOTER: &str = concat!(
+    "* The above is the current state of my project.\n",
+    "* Each node above is an XML-wrapped code snippet using relative Windows-style file path tags.\n",
+    "* Provide context above and below code changes to be explicit on where any change should occur.\n",
+    "* Under text under [Additional Commands] should be read very carefully and followed absolutely\n",
+);
 
-    for key in plan.entries().keys() {
-        let Some(tag) = key.as_path().to_str() else {
-            summary.files_skipped += 1;
-            summary.skipped_non_utf8_paths += 1;
-            eprintln!("⚠️ Skipping non-UTF-8 path {:?}", key.as_path());
-            continue;
+pub(crate) fn valid_frame_tag(tag: &str) -> bool {
+    !tag.contains(['<', '>', '\n', '\r'])
+}
+
+fn closing_frame(tag: &str) -> String {
+    format!("\n</{tag}>\n\n")
+}
+
+pub(crate) fn unambiguous_frame(tag: &str, contents: &str) -> bool {
+    let closing = closing_frame(tag);
+    valid_frame_tag(tag)
+        && !contents.contains(&closing)
+        // A trailing partial delimiter can consume the renderer's next LF.
+        && !contents.ends_with(&closing[..closing.len() - 1])
+}
+
+/// Conservative legacy recognition: parse the entire framing, not a footer
+/// substring. The byte format has no authentication or escaping; ambiguous
+/// framing is deliberately not proof of provenance.
+pub(crate) fn verified_wrapper(bytes: &[u8]) -> bool {
+    let Ok(mut rest) = std::str::from_utf8(bytes) else {
+        return false;
+    };
+    let mut previous = None;
+    while let Some(opening) = rest.strip_prefix('<') {
+        let Some((tag, body)) = opening.split_once(">\n") else {
+            return false;
         };
-        match source_path(plan.root(), key).and_then(std::fs::read_to_string) {
-            Ok(contents) => {
-                writeln!(output, "<{tag}>")?;
-                writeln!(output, "{contents}")?;
-                writeln!(output, "</{tag}>\n")?;
-                summary.files_written += 1;
-            }
-            Err(e) => {
-                summary.files_skipped += 1;
-                if e.kind() == ErrorKind::InvalidData {
-                    summary.skipped_non_utf8_files += 1;
-                }
-                eprintln!("⚠️ Skipping {:?}: {}", key.as_path(), e);
-            }
+        let Ok(key) = RelativeKey::new(Path::new(tag)) else {
+            return false;
+        };
+        if !valid_frame_tag(tag)
+            || key.as_path().as_os_str() != tag
+            || key.as_path().components().any(is_git_component)
+            || previous.as_ref().is_some_and(|old| old >= &key)
+        {
+            return false;
         }
+        let closing = closing_frame(tag);
+        let Some((_, next)) = body.split_once(&closing) else {
+            return false;
+        };
+        previous = Some(key);
+        rest = next;
     }
-
-    // Append instructional text
-    writeln!(output, "* The above is the current state of my project.")?;
-    writeln!(output, "* Each node above is an XML-wrapped code snippet using relative Windows-style file path tags.")?;
-    writeln!(output, "* Provide context above and below code changes to be explicit on where any change should occur.")?;
-    writeln!(
-        output,
-        "* Under text under [Additional Commands] should be read very carefully and followed absolutely"
-    )?;
-
-    Ok(summary)
+    let Some(tail) = rest.strip_prefix(FOOTER) else {
+        return false;
+    };
+    tail.is_empty()
+        || tail
+            .strip_prefix("\n[Additional Commands]\n\n")
+            .and_then(|instructions| instructions.strip_suffix("\n\n\n"))
+            .is_some_and(|instructions| !instructions.trim().is_empty())
 }
 
 /// Determines whether a file should be processed based on its extension.
@@ -263,64 +255,6 @@ fn is_human_readable(path: &Path, valid_exts: &[String]) -> bool {
     false
 }
 
-/// Appends a block of custom user-provided text to the end of the output file,
-/// under a `[Additional Commands]` header.
-///
-/// # Purpose
-/// Allows users to supplement a tagged output file with additional
-/// instructions, prompts, or commands that should be interpreted after the code sections.
-///
-/// # Parameters
-/// - `file_path`: Path to the caller-selected output file to append to.
-/// - `additional_commands`: Multiline string of user-defined commands or instructions to include.
-///
-/// # Behavior
-/// - Opens the file in append mode, creating it if it does not exist.
-/// - Writes a new section labeled `[Additional Commands]` followed by the content of `additional_commands`.
-/// - Ensures newline padding before and after for readability and visual separation.
-///
-/// # Output Format
-/// The appended section will resemble:
-/// ```text
-/// [Additional Commands]
-/// user instructions...
-/// ```
-///
-/// # Returns
-/// - `Ok(())` if writing was successful.
-/// - `Err(std::io::Error)` if the file could not be opened or written to.
-///
-/// # Panics
-/// - This function does not panic. All I/O operations are fallible and propagated using `?`.
-///
-/// # Notes
-/// - If `additional_commands` is empty, the section is still written unless filtered externally.
-/// - Multiple calls will result in multiple `[Additional Commands]` sections unless deduplicated by the caller.
-/// - No sanitization or validation is performed on the `additional_commands` text.
-///
-/// # Use Cases
-/// - Appending detailed user instructions to aid post-processing of the file.
-/// - Integrating command prompts or AI instructions for tools like ChatGPT.
-///
-/// # Example
-/// ```rust
-/// append_additional_commands("project_context.txt", "TODO: Review all unwrap() usages.")?;
-/// ```
-///
-/// # See Also
-/// - [`write_legacy_plan`]: Creates the initial tagged output file.
-pub fn append_additional_commands(
-    file_path: impl AsRef<Path>,
-    additional_commands: &str,
-) -> std::io::Result<()> {
-    let mut file = File::options().create(true).append(true).open(file_path)?;
-
-    writeln!(file, "\n[Additional Commands]")?;
-    writeln!(file, "{}\n", additional_commands)?;
-
-    Ok(())
-}
-
 /// Test adapter through the same planner and writer as production.
 #[cfg(test)]
 fn write_folder_tags(
@@ -331,7 +265,7 @@ fn write_folder_tags(
     output_path: &Path,
 ) -> io::Result<WriteFolderTagsSummary> {
     use crate::context::SelectionPolicy;
-    use crate::generation::{prepare_plan, TagGenerationRequest};
+    use crate::generation::{generate_tag_output, TagGenerationRequest};
     let request = TagGenerationRequest {
         root_dir: dir.to_owned(),
         selection: SelectionPolicy::LegacyExtensions {
@@ -345,7 +279,7 @@ fn write_folder_tags(
         copy_to_clipboard: false,
         open_after: false,
     };
-    write_legacy_plan(&prepare_plan(&request, &Cancellation::default(), |_| {})?)
+    generate_tag_output(request).map(|result| result.counts)
 }
 
 #[cfg(test)]
@@ -353,6 +287,22 @@ mod tests {
     use super::*;
     use std::fs;
     use tempfile::tempdir;
+
+    #[test]
+    fn legacy_recognition_does_not_authorize_framing_characters_or_a_footer_suffix() {
+        for tag in ["bad<.rs", "bad>.rs", "bad\n.rs", "bad\r.rs"] {
+            assert!(!unambiguous_frame(tag, "body"));
+            assert!(!verified_wrapper(
+                format!("<{tag}>\nbody\n</{tag}>\n\n{FOOTER}").as_bytes()
+            ));
+        }
+        assert!(!verified_wrapper(
+            format!("source text\n{FOOTER}").as_bytes()
+        ));
+        assert!(verified_wrapper(
+            format!("<ok.rs>\nbody\n</ok.rs>\n\n{FOOTER}").as_bytes()
+        ));
+    }
 
     fn valid_exts() -> Vec<String> {
         vec!["rs".to_string()]

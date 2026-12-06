@@ -2,7 +2,7 @@
 //!
 //! This module is the single generation path used by both GUI and CLI entry points. Each
 //! caller translates user input into a [`TagGenerationRequest`] and then calls
-//! [`generate_tag_output`] to scan files, write tagged output, append preset/manual text,
+//! [`generate_tag_output`] to scan files, publish tagged output with preset/manual text,
 //! and optionally copy the result to the clipboard.
 //!
 //! # Architecture Notes
@@ -12,13 +12,20 @@
 //! - Output paths are caller-selected: both current entry points default to `tags_output.txt`, but both can override it.
 //! - Callers remain responsible for presenting dialogs, printing summaries, or opening generated files.
 
-use crate::context::{Cancellation, Coverage, Detail, Progress, RelativeKey, SelectionPolicy};
+use crate::context::{
+    Cancellation, Coverage, Detail, Progress, RelativeKey, SecondaryStatus, SelectionPolicy,
+};
 use crate::file_ops::{
-    append_additional_commands, discover_legacy, source_path, write_legacy_plan,
+    discover_legacy, source_path, unambiguous_frame, verified_wrapper, WriteFolderTagsSummary,
+    FOOTER,
+};
+use crate::publication::{
+    fingerprint, inspect, Destination, DirectoryChain, Fingerprint, Stamp, TEMP_PREFIX,
 };
 use crate::utils::copy_to_clipboard;
+use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
-use std::io::{self, Error, ErrorKind};
+use std::io::{self, BufWriter, Error, ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 
 /// Request data needed to generate a tagged output file.
@@ -43,23 +50,18 @@ pub(crate) struct Representation {
 #[derive(Debug)]
 pub(crate) struct ExportPlan {
     root: PathBuf,
+    root_chain: DirectoryChain,
     entries: BTreeMap<RelativeKey, Representation>,
     legacy_recursive: Option<bool>,
-    output: PathBuf,
+    destination: Destination,
+    output_path: PathBuf,
     instructions: String,
 }
 
+#[cfg(test)]
 impl ExportPlan {
-    pub(crate) fn root(&self) -> &Path {
-        &self.root
-    }
-
     pub(crate) fn entries(&self) -> &BTreeMap<RelativeKey, Representation> {
         &self.entries
-    }
-
-    pub(crate) fn output(&self) -> &Path {
-        &self.output
     }
 
     pub(crate) fn legacy_recursive(&self) -> Option<bool> {
@@ -89,6 +91,8 @@ pub(crate) fn prepare_plan(
             "root must be a directory outside Git internals",
         ));
     }
+    let root_chain = DirectoryChain::capture(&root)?;
+    let destination = Destination::classify(&root_chain, &request.output_path)?;
     let mut entries = BTreeMap::new();
     let legacy_recursive = match &request.selection {
         SelectionPolicy::LegacyExtensions {
@@ -103,6 +107,9 @@ pub(crate) fn prepare_plan(
                 ignored_folders,
                 cancel,
                 |key| {
+                    if destination.is_chosen(&root.join(key.as_path())) {
+                        return;
+                    }
                     entries.insert(
                         key,
                         Representation {
@@ -168,9 +175,11 @@ pub(crate) fn prepare_plan(
     cancel.check()?;
     Ok(ExportPlan {
         root,
+        root_chain,
         entries,
         legacy_recursive,
-        output: request.output_path.clone(),
+        destination,
+        output_path: request.output_path.clone(),
         instructions: combine_additional_commands(
             request.preset_texts.iter().map(String::as_str),
             &request.additional_commands,
@@ -182,48 +191,201 @@ pub(crate) fn prepare_plan(
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GenerationSummary {
     pub output_path: PathBuf,
-    pub files_written: usize,
-    pub files_skipped: usize,
-    pub skipped_non_utf8_files: usize,
-    pub skipped_non_utf8_paths: usize,
+    pub counts: WriteFolderTagsSummary,
     pub recursive: bool,
+    pub clipboard: SecondaryStatus,
 }
 
 /// Generates tagged output for a request without displaying GUI dialogs.
-pub fn generate_tag_output(request: TagGenerationRequest) -> std::io::Result<GenerationSummary> {
-    let plan = prepare_plan(&request, &Cancellation::default(), |_| {})?;
-    let recursive = plan.legacy_recursive().ok_or_else(|| {
-        Error::new(ErrorKind::Unsupported, "explicit export (including excerpt and detail rendering) is not supported by the legacy writer")
-    })?;
+pub fn generate_tag_output(request: TagGenerationRequest) -> io::Result<GenerationSummary> {
+    let cancel = Cancellation::default();
+    let plan = prepare_plan(&request, &cancel, |_| {})?;
+    let mut result = publish_plan(plan, &cancel, |_| {}, |_| Ok(()))?;
+    if request.copy_to_clipboard {
+        result.clipboard = match copy_to_clipboard(&result.output_path.to_string_lossy()) {
+            Ok(_) => SecondaryStatus::Succeeded,
+            Err(err) => SecondaryStatus::Failed(err.to_string()),
+        };
+    }
+    Ok(result)
+}
 
-    if request.output_path.is_dir() {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Boundary {
+    Write,
+    Finalize,
+    Publish,
+    VerifyTemporary,
+    Committed,
+}
+
+struct HashingWriter<W> {
+    sink: W,
+    hash: Sha256,
+}
+
+impl<W: Write> Write for HashingWriter<W> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        let written = self.sink.write(bytes)?;
+        self.hash.update(&bytes[..written]);
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.sink.flush()
+    }
+}
+
+fn publish_plan(
+    plan: ExportPlan,
+    cancel: &Cancellation,
+    mut progress: impl FnMut(Progress),
+    mut boundary: impl FnMut(Boundary) -> io::Result<()>,
+) -> io::Result<GenerationSummary> {
+    cancel.check()?;
+    let mut temporary = plan.destination.temporary()?;
+    let (rendered, expected_bytes) = {
+        let mut writer = HashingWriter {
+            sink: BufWriter::new(temporary.file_mut()),
+            hash: Sha256::new(),
+        };
+        let rendered = render_plan(&plan, &mut writer, cancel, &mut progress)?;
+        boundary(Boundary::Write)?;
+        writer.flush()?;
+        (rendered, writer.hash.finalize().into())
+    };
+    boundary(Boundary::Finalize)?;
+    temporary.file().sync_all()?;
+    let finalized = inspect(temporary.file())?;
+    progress(Progress::Publishing);
+    boundary(Boundary::Publish)?;
+    plan.root_chain.check()?;
+    for (key, stamp, digest) in &rendered.sources {
+        cancel.check()?;
+        let mut file = plan.root_chain.open_source(&plan.root, key)?;
+        if inspect(&file)? != *stamp
+            || fingerprint(&mut file)? != *digest
+            || inspect(&file)? != *stamp
+            || inspect(&plan.root_chain.open_source(&plan.root, key)?)? != *stamp
+        {
+            return Err(Error::other(format!(
+                "source {:?} changed; refresh and retry",
+                key.as_path()
+            )));
+        }
+    }
+    let counts = rendered.counts;
+    plan.destination
+        .publish(temporary, finalized, expected_bytes, cancel, || {
+            boundary(Boundary::VerifyTemporary)
+        })?;
+    // The publication syscall is the commit point, not the caller's next poll.
+    let _ = boundary(Boundary::Committed);
+    Ok(GenerationSummary {
+        output_path: plan.output_path.clone(),
+        counts,
+        recursive: plan.legacy_recursive.unwrap_or(false),
+        clipboard: SecondaryStatus::NotRequested,
+    })
+}
+
+#[derive(Debug)]
+pub(crate) struct Rendered<'a> {
+    pub(crate) counts: WriteFolderTagsSummary,
+    sources: Vec<(&'a RelativeKey, Stamp, Fingerprint)>,
+}
+
+/// The same complete stream can target a file or a preview sink. Callers must
+/// discard a partial stream on error.
+pub(crate) fn render_plan<'a>(
+    plan: &'a ExportPlan,
+    mut output: impl Write,
+    cancel: &Cancellation,
+    mut progress: impl FnMut(Progress),
+) -> io::Result<Rendered<'a>> {
+    let mut counts = WriteFolderTagsSummary::default();
+    let mut sources = Vec::new();
+    for (index, (key, representation)) in plan.entries.iter().enumerate() {
+        progress(Progress::Rendering {
+            processed: index,
+            total: plan.entries.len(),
+        });
+        cancel.check()?;
+        if representation.coverage != Coverage::Full || representation.detail != Detail::Full {
+            return Err(Error::new(
+                ErrorKind::Unsupported,
+                "excerpt and reduced detail rendering are not yet supported",
+            ));
+        }
+        let Some(tag) = key.as_path().to_str() else {
+            counts.files_skipped += 1;
+            counts.skipped_non_utf8_paths += 1;
+            eprintln!("Skipping non-UTF-8 path {:?}", key.as_path());
+            continue;
+        };
+        if key.as_path().components().any(|component| {
+            component
+                .as_os_str()
+                .as_encoded_bytes()
+                .starts_with(TEMP_PREFIX.as_bytes())
+        }) {
+            continue;
+        }
+        let mut file = match plan.root_chain.open_source(&plan.root, key) {
+            Ok(file) => file,
+            Err(err) if err.kind() != ErrorKind::InvalidInput => {
+                counts.files_skipped += 1;
+                eprintln!("Skipping {:?}: {err}", key.as_path());
+                continue;
+            }
+            Err(err) => return Err(err),
+        };
+        let stamp = inspect(&file)?;
+        plan.destination.check_source(stamp)?;
+        let mut contents = String::new();
+        let read = file.read_to_string(&mut contents);
+        if inspect(&file)? != stamp
+            || inspect(&plan.root_chain.open_source(&plan.root, key)?)? != stamp
+        {
+            return Err(Error::other(format!(
+                "source {:?} changed while reading; refresh and retry",
+                key.as_path()
+            )));
+        }
+        if let Err(err) = read {
+            counts.files_skipped += 1;
+            counts.skipped_non_utf8_files += usize::from(err.kind() == ErrorKind::InvalidData);
+            eprintln!("Skipping {:?}: {err}", key.as_path());
+            continue;
+        }
+        if verified_wrapper(contents.as_bytes()) {
+            continue;
+        }
+        if plan.destination.is_in_root() && !unambiguous_frame(tag, &contents) {
+            return Err(Error::new(
+                ErrorKind::InvalidInput,
+                format!(
+                    "legacy framing for {:?} cannot be recognized reliably; choose an output path outside the project",
+                    key.as_path()
+                ),
+            ));
+        }
+        writeln!(output, "<{tag}>\n{contents}\n</{tag}>\n")?;
+        counts.files_written += 1;
+        sources.push((key, stamp, fingerprint(contents.as_bytes())?));
+    }
+    cancel.check()?;
+    if plan.legacy_recursive.is_none() && counts.files_written == 0 {
         return Err(Error::new(
             ErrorKind::InvalidInput,
-            "output_path must not point to an existing directory",
+            "explicit selection has no usable files",
         ));
     }
-
-    let write_summary = write_legacy_plan(&plan)?;
-
+    output.write_all(FOOTER.as_bytes())?;
     if !plan.instructions.trim().is_empty() {
-        append_additional_commands(plan.output(), &plan.instructions)?;
+        writeln!(output, "\n[Additional Commands]\n{}\n", plan.instructions)?;
     }
-
-    if request.copy_to_clipboard {
-        let output_path_string = request.output_path.to_string_lossy();
-        copy_to_clipboard(&output_path_string)?;
-    }
-
-    let _ = request.open_after;
-
-    Ok(GenerationSummary {
-        output_path: request.output_path,
-        files_written: write_summary.files_written,
-        files_skipped: write_summary.files_skipped,
-        skipped_non_utf8_files: write_summary.skipped_non_utf8_files,
-        skipped_non_utf8_paths: write_summary.skipped_non_utf8_paths,
-        recursive,
-    })
+    Ok(Rendered { counts, sources })
 }
 
 fn combine_additional_commands<'a>(
@@ -291,7 +453,6 @@ mod tests {
             fs::write(root.join(file), "synthetic")?;
         }
         let output = root.join("existing.txt");
-        fs::write(&output, "keep me")?;
         let mut request = request(root.to_owned(), output.clone());
         let mut readme = selected("README");
         readme.detail = Some(Detail::Full);
@@ -301,22 +462,24 @@ mod tests {
         };
         let plan = prepare_plan(&request, &Cancellation::default(), |_| {})?;
         fs::write(root.join("added.rs"), "not selected")?;
-        let keys: Vec<_> = plan.entries().keys().map(RelativeKey::as_path).collect();
+        let keys: Vec<_> = plan.entries.keys().map(RelativeKey::as_path).collect();
         assert_eq!(keys, [Path::new(".hidden/日本語"), Path::new("README")]);
-        assert_eq!(plan.entries()[&selected("README").key].detail, Detail::Full);
+        assert_eq!(plan.entries[&selected("README").key].detail, Detail::Full);
         assert_eq!(
-            plan.entries()[&selected(".hidden/日本語").key].detail,
+            plan.entries[&selected(".hidden/日本語").key].detail,
             Detail::Reduced
         );
         assert_eq!(
-            write_legacy_plan(&plan).unwrap_err().kind(),
+            render_plan(&plan, Vec::new(), &Cancellation::default(), |_| {})
+                .unwrap_err()
+                .kind(),
             ErrorKind::Unsupported
         );
         assert_eq!(
             generate_tag_output(request).unwrap_err().kind(),
             ErrorKind::Unsupported
         );
-        assert_eq!(fs::read(output)?, b"keep me");
+        assert!(!output.exists());
         Ok(())
     }
 
@@ -358,7 +521,7 @@ mod tests {
             default_detail: Detail::Full,
         };
         let plan = prepare_plan(&request, &Cancellation::default(), |_| {})?;
-        assert_eq!(plan.entries()[&full.key].coverage, excerpt(1).coverage);
+        assert_eq!(plan.entries[&full.key].coverage, excerpt(1).coverage);
         assert_eq!(
             generate_tag_output(request).unwrap_err().kind(),
             ErrorKind::Unsupported
@@ -409,16 +572,19 @@ mod tests {
         let output = root.join("result.txt");
         fs::write(root.join("upper.RS"), "excluded")?;
         let summary = generate_tag_output(request(root.to_owned(), output.clone()))?;
-        assert_eq!((summary.files_written, summary.files_skipped), (0, 0));
+        assert_eq!(
+            (summary.counts.files_written, summary.counts.files_skipped),
+            (0, 0)
+        );
         assert_eq!(fs::read(&output)?, FOOTER.as_bytes());
 
         fs::write(root.join("bad.rs"), [0xff])?;
         let summary = generate_tag_output(request(root.to_owned(), output.clone()))?;
         assert_eq!(
             (
-                summary.files_written,
-                summary.files_skipped,
-                summary.skipped_non_utf8_files
+                summary.counts.files_written,
+                summary.counts.files_skipped,
+                summary.counts.skipped_non_utf8_files
             ),
             (0, 1, 1)
         );
@@ -450,7 +616,7 @@ mod tests {
         request.preset_texts = vec![" preset ".into()];
         request.additional_commands =
             crate::cli::resolve_additional_commands(Some(&commands), Some("inline")).unwrap();
-        assert_eq!(generate_tag_output(request)?.files_written, 2);
+        assert_eq!(generate_tag_output(request)?.counts.files_written, 2);
         let a = Path::new("src").join("a.rs");
         let unicode = Path::new("src").join("日本語.rs");
         let expected = format!(
@@ -476,8 +642,8 @@ mod tests {
         let summary = generate_tag_output(request)?;
 
         assert_eq!(summary.output_path, output_path);
-        assert_eq!(summary.files_written, 1);
-        assert_eq!(summary.files_skipped, 0);
+        assert_eq!(summary.counts.files_written, 1);
+        assert_eq!(summary.counts.files_skipped, 0);
         assert!(output_path.exists());
         assert!(!temp.path().join("tags_output.txt").exists());
         assert!(!project.join("tags_output.txt").exists());
@@ -506,7 +672,7 @@ mod tests {
 
         let summary = generate_tag_output(request)?;
 
-        assert_eq!(summary.files_written, 2);
+        assert_eq!(summary.counts.files_written, 2);
         assert!(summary.recursive);
         let output = fs::read_to_string(output_path)?;
         assert!(output.contains("main.rs"));
@@ -580,6 +746,439 @@ mod tests {
         );
         assert!(!output.exists());
 
+        Ok(())
+    }
+
+    #[test]
+    fn arbitrary_in_root_destination_is_not_evidence_of_previous_export() -> io::Result<()> {
+        let temp = tempdir()?;
+        let root = temp.path();
+        fs::write(root.join("selected.rs"), "selected")?;
+        for dir in ["ignored", ".pruned"] {
+            fs::create_dir(root.join(dir))?;
+        }
+        for name in [
+            "unselected.txt",
+            "ignored/file.rs",
+            ".pruned/file.rs",
+            "selected.rs",
+        ] {
+            let output = root.join(name);
+            let forged = format!("ordinary source\n{FOOTER}");
+            fs::write(&output, &forged)?;
+            let mut req = request(root.into(), output.clone());
+            req.selection = legacy(true, vec!["ignored".into()]);
+            assert_eq!(
+                generate_tag_output(req).unwrap_err().kind(),
+                ErrorKind::InvalidInput
+            );
+            assert_eq!(fs::read_to_string(output)?, forged);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn directory_only_output_spellings_cannot_replace_existing_outside_file() -> io::Result<()> {
+        let temp = tempdir()?;
+        let root = temp.path().join("project");
+        fs::create_dir(&root)?;
+        let output = temp.path().join("outside.txt");
+        fs::write(&output, "keep original outside file")?;
+        for suffix in ["/", "/."].into_iter().chain(
+            if cfg!(windows) {
+                &["\\", "\\."][..]
+            } else {
+                &[]
+            }
+            .iter()
+            .copied(),
+        ) {
+            let mut raw = output.as_os_str().to_owned();
+            raw.push(suffix);
+            let err = generate_tag_output(request(root.clone(), raw.into())).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::InvalidInput);
+            assert_eq!(fs::read(&output)?, b"keep original outside file");
+        }
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_parent_alias_neither_bypasses_classification_nor_reexports_output() -> io::Result<()>
+    {
+        let temp = tempdir()?;
+        let root = temp.path().join("project");
+        fs::create_dir(&root)?;
+        fs::write(root.join("source.rs"), "keep")?;
+        let created = std::process::Command::new("cmd.exe")
+            .args(["/D", "/C", "mklink", "/J", "alias", "project"])
+            .current_dir(temp.path())
+            .output()?;
+        assert!(created.status.success(), "{created:?}");
+        let alias = temp.path().join("alias");
+        let err = generate_tag_output(request(root.clone(), alias.join("source.rs"))).unwrap_err();
+        assert!(err.to_string().contains("not a verified wrapper artifact"));
+        assert_eq!(fs::read(root.join("source.rs"))?, b"keep");
+
+        let req = request(root.clone(), alias.join("context.rs"));
+        generate_tag_output(req.clone())?;
+        assert_eq!(generate_tag_output(req)?.counts.files_written, 1);
+        assert_eq!(
+            fs::read(root.join("context.rs"))?,
+            format!("<source.rs>\nkeep\n</source.rs>\n\n{FOOTER}").as_bytes()
+        );
+        fs::remove_dir(alias)?;
+        Ok(())
+    }
+
+    #[test]
+    fn same_length_temp_tampering_with_restored_mtime_preserves_prior_output() -> io::Result<()> {
+        use std::fs::{FileTimes, OpenOptions};
+        let temp = tempdir()?;
+        let root = temp.path();
+        let output = root.join("context.txt");
+        let req = request(root.into(), output.clone());
+        generate_tag_output(req.clone())?;
+        fs::write(root.join("source.rs"), "new content")?;
+        let cancel = Cancellation::default();
+        let plan = prepare_plan(&req, &cancel, |_| {})?;
+        let err = publish_plan(
+            plan,
+            &cancel,
+            |_| {},
+            |step| {
+                if step == Boundary::Publish {
+                    let sibling = fs::read_dir(root)?
+                        .filter_map(Result::ok)
+                        .find(|entry| {
+                            entry
+                                .file_name()
+                                .as_encoded_bytes()
+                                .starts_with(TEMP_PREFIX.as_bytes())
+                        })
+                        .expect("expected a live temporary sibling");
+                    let mut tamper = OpenOptions::new().write(true).open(sibling.path())?;
+                    let original = tamper.metadata()?;
+                    tamper.write_all(b"!")?;
+                    tamper.set_times(FileTimes::new().set_modified(original.modified()?))?;
+                    assert_eq!(tamper.metadata()?.len(), original.len());
+                    assert_eq!(tamper.metadata()?.modified()?, original.modified()?);
+                }
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("content changed after rendering"),
+            "{err}"
+        );
+        assert_eq!(fs::read(output)?, FOOTER.as_bytes());
+        assert_eq!(fs::read_dir(root)?.count(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn ambiguous_source_body_refuses_in_root_but_preserves_legacy_bytes_outside() -> io::Result<()>
+    {
+        let temp = tempdir()?;
+        let root = temp.path().join("project");
+        fs::create_dir(&root)?;
+        let output = root.join("context.txt");
+        let req = request(root.clone(), output.clone());
+        generate_tag_output(req.clone())?;
+        for body in ["first\n</source.rs>\n\nlast", "first\n</source.rs>\n"] {
+            fs::write(root.join("source.rs"), body)?;
+            let err = generate_tag_output(req.clone()).unwrap_err();
+            assert!(err
+                .to_string()
+                .contains("choose an output path outside the project"));
+            assert_eq!(fs::read(&output)?, FOOTER.as_bytes());
+            let outside = temp.path().join("outside.txt");
+            generate_tag_output(request(root.clone(), outside.clone()))?;
+            assert_eq!(
+                fs::read(outside)?,
+                format!("<source.rs>\n{body}\n</source.rs>\n\n{FOOTER}").as_bytes()
+            );
+        }
+        assert_eq!(fs::read_dir(root)?.count(), 2);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unrecognizable_path_refuses_in_root_but_keeps_native_bytes_outside() -> io::Result<()> {
+        let temp = tempdir()?;
+        let root = temp.path().join("project");
+        fs::create_dir(&root)?;
+        let name = "angle>bracket.rs";
+        fs::write(root.join(name), "body")?;
+        let output = root.join("context.txt");
+        let err = generate_tag_output(request(root.clone(), output.clone())).unwrap_err();
+        assert!(err
+            .to_string()
+            .contains("choose an output path outside the project"));
+        assert!(!output.exists());
+        let outside = temp.path().join("outside.txt");
+        generate_tag_output(request(root, outside.clone()))?;
+        assert_eq!(
+            fs::read(outside)?,
+            format!("<{name}>\nbody\n</{name}>\n\n{FOOTER}").as_bytes()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn outside_hardlink_to_pruned_source_is_refused() -> io::Result<()> {
+        let temp = tempdir()?;
+        let root = temp.path().join("project");
+        fs::create_dir_all(root.join(".pruned"))?;
+        let source = root.join(".pruned/source.rs");
+        fs::write(&source, "keep")?;
+        let output = temp.path().join("outside.txt");
+        fs::hard_link(&source, &output)?;
+        assert_eq!(
+            generate_tag_output(request(root, output.clone()))
+                .unwrap_err()
+                .kind(),
+            ErrorKind::InvalidInput
+        );
+        assert_eq!(fs::read(&source)?, b"keep");
+        assert_eq!(fs::read(&output)?, b"keep");
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn refuses_output_symlink_even_outside_project() -> io::Result<()> {
+        let temp = tempdir()?;
+        let root = temp.path().join("project");
+        fs::create_dir(&root)?;
+        let source = root.join("source.rs");
+        fs::write(&source, "keep")?;
+        let output = temp.path().join("alias.txt");
+        std::os::unix::fs::symlink(&source, &output)?;
+        assert_eq!(
+            generate_tag_output(request(root, output.clone()))
+                .unwrap_err()
+                .kind(),
+            ErrorKind::InvalidInput
+        );
+        assert!(fs::symlink_metadata(output)?.is_symlink());
+        assert_eq!(fs::read(source)?, b"keep");
+        Ok(())
+    }
+
+    #[test]
+    fn replacement_excludes_current_other_and_temporary_artifacts() -> io::Result<()> {
+        let temp = tempdir()?;
+        let root = temp.path();
+        let output = root.join("context.rs");
+        let previous = root.join("previous.rs");
+        fs::write(root.join("source.rs"), "original")?;
+        generate_tag_output(request(root.into(), output.clone()))?;
+        fs::rename(&output, &previous)?;
+        generate_tag_output(request(root.into(), output.clone()))?;
+        fs::write(root.join(".cfw-export-abandoned.rs"), "abandoned")?;
+        fs::write(root.join("source.rs"), "edited")?;
+        let req = request(root.into(), output.clone());
+        let cancel = Cancellation::default();
+        let plan = prepare_plan(&req, &cancel, |_| {})?;
+        let mut preview = Vec::new();
+        assert_eq!(
+            render_plan(&plan, &mut preview, &cancel, |_| {})?
+                .counts
+                .files_written,
+            1
+        );
+        let result = publish_plan(plan, &cancel, |_| {}, |_| Ok(()))?;
+        assert_eq!(result.counts.files_written, 1);
+        assert_eq!(fs::read(&output)?, preview);
+        assert_eq!(
+            preview,
+            format!("<source.rs>\nedited\n</source.rs>\n\n{FOOTER}").as_bytes()
+        );
+        assert!(fs::read_to_string(previous)?.contains("original"));
+        Ok(())
+    }
+
+    #[test]
+    fn explicit_full_exports_extensionless_but_no_usable_entry_preserves_previous() -> io::Result<()>
+    {
+        let temp = tempdir()?;
+        let root = temp.path().join("project");
+        fs::create_dir(&root)?;
+        let output = temp.path().join("outside.txt");
+        fs::write(&output, "intentional replacement")?;
+        fs::write(root.join("README"), "support")?;
+        let mut req = request(root.clone(), output.clone());
+        req.selection = SelectionPolicy::Explicit {
+            files: vec![selected("README")],
+            default_detail: Detail::Full,
+        };
+        assert_eq!(generate_tag_output(req.clone())?.counts.files_written, 1);
+        let saved = fs::read(&output)?;
+        fs::write(root.join("README"), [0xff])?;
+        assert!(generate_tag_output(req)
+            .unwrap_err()
+            .to_string()
+            .contains("no usable"));
+        assert_eq!(fs::read(output)?, saved);
+        Ok(())
+    }
+
+    #[test]
+    fn prepublication_failures_and_cancellation_preserve_output() -> io::Result<()> {
+        let temp = tempdir()?;
+        let root = temp.path();
+        let output = root.join("context.rs");
+        fs::write(root.join("source.rs"), "original")?;
+        let req = request(root.into(), output.clone());
+        generate_tag_output(req.clone())?;
+        let saved = fs::read(&output)?;
+        fs::write(root.join("source.rs"), "edited")?;
+        for failure in [Boundary::Write, Boundary::Finalize, Boundary::Publish] {
+            let cancel = Cancellation::default();
+            let plan = prepare_plan(&req, &cancel, |_| {})?;
+            let error = publish_plan(
+                plan,
+                &cancel,
+                |_| {},
+                |step| {
+                    if step == failure {
+                        if step == Boundary::Publish {
+                            cancel.cancel();
+                        } else {
+                            return Err(Error::other("injected I/O failure"));
+                        }
+                    }
+                    Ok(())
+                },
+            )
+            .unwrap_err();
+            assert_eq!(
+                error.kind(),
+                if failure == Boundary::Publish {
+                    ErrorKind::Interrupted
+                } else {
+                    ErrorKind::Other
+                }
+            );
+            assert_eq!(fs::read(&output)?, saved);
+            assert_eq!(fs::read_dir(root)?.count(), 2);
+        }
+        let cancel = Cancellation::default();
+        let plan = prepare_plan(&req, &cancel, |_| {})?;
+        let result = publish_plan(
+            plan,
+            &cancel,
+            |_| {},
+            |step| {
+                if step == Boundary::Committed {
+                    cancel.cancel();
+                }
+                Ok(())
+            },
+        )?;
+        assert_eq!(result.counts.files_written, 1);
+        assert!(fs::read_to_string(output)?.contains("edited"));
+        Ok(())
+    }
+
+    #[test]
+    fn destination_changed_during_temporary_verification_is_not_clobbered() -> io::Result<()> {
+        let temp = tempdir()?;
+        let root = temp.path();
+        let output = root.join("context.txt");
+        let moved = root.join("previous.txt");
+        let req = request(root.into(), output.clone());
+        generate_tag_output(req.clone())?;
+        fs::write(root.join("source.rs"), "new context")?;
+        let cancel = Cancellation::default();
+        let plan = prepare_plan(&req, &cancel, |_| {})?;
+        let error = publish_plan(
+            plan,
+            &cancel,
+            |_| {},
+            |step| {
+                if step == Boundary::VerifyTemporary {
+                    fs::rename(&output, &moved)?;
+                    fs::write(&output, "external replacement")?;
+                }
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("output changed since planning"),
+            "{error}"
+        );
+        assert_eq!(fs::read(&output)?, b"external replacement");
+        assert_eq!(fs::read(&moved)?, FOOTER.as_bytes());
+        assert_eq!(fs::read_dir(root)?.count(), 3);
+        Ok(())
+    }
+
+    #[test]
+    fn destination_changed_before_publish_is_not_clobbered() -> io::Result<()> {
+        let temp = tempdir()?;
+        let root = temp.path();
+        let output = root.join("context.txt");
+        let req = request(root.into(), output.clone());
+        let cancel = Cancellation::default();
+        for existed in [false, true] {
+            if existed {
+                generate_tag_output(req.clone())?;
+            }
+            let plan = prepare_plan(&req, &cancel, |_| {})?;
+            let error = publish_plan(
+                plan,
+                &cancel,
+                |_| {},
+                |step| {
+                    if step == Boundary::Publish {
+                        if existed {
+                            fs::rename(&output, root.join("moved.txt"))?;
+                        }
+                        fs::write(&output, "externally created source")?;
+                    }
+                    Ok(())
+                },
+            )
+            .unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::InvalidInput);
+            assert_eq!(fs::read(&output)?, b"externally created source");
+            fs::remove_file(&output)?;
+        }
+        assert_eq!(fs::read(root.join("moved.txt"))?, FOOTER.as_bytes());
+        Ok(())
+    }
+
+    #[test]
+    fn source_changed_after_render_does_not_replace_previous_output() -> io::Result<()> {
+        let temp = tempdir()?;
+        let root = temp.path();
+        let source = root.join("source.rs");
+        let output = root.join("context.txt");
+        fs::write(&source, "original")?;
+        let req = request(root.into(), output.clone());
+        generate_tag_output(req.clone())?;
+        let saved = fs::read(&output)?;
+        let cancel = Cancellation::default();
+        let plan = prepare_plan(&req, &cancel, |_| {})?;
+        let err = publish_plan(
+            plan,
+            &cancel,
+            |_| {},
+            |step| {
+                if step == Boundary::Publish {
+                    fs::write(&source, "external edit")?;
+                }
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("changed; refresh"));
+        assert_eq!(fs::read(&output)?, saved);
         Ok(())
     }
 

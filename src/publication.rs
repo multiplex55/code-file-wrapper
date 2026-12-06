@@ -1,0 +1,454 @@
+//! File identity and atomic sibling publication for local filesystems.
+use crate::context::Cancellation;
+use crate::file_ops::{is_git_component, is_link, verified_wrapper};
+use sha2::{Digest, Sha256};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, BufRead, BufReader, Error, ErrorKind, Read, Seek};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::SystemTime;
+use tempfile::{Builder, NamedTempFile};
+
+pub(crate) const TEMP_PREFIX: &str = ".cfw-export-";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Identity(u64, u64);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Stamp {
+    pub(crate) identity: Identity,
+    links: u64,
+    size: u64,
+    modified: SystemTime,
+}
+
+pub(crate) type Fingerprint = [u8; 32];
+
+pub(crate) fn fingerprint(mut reader: impl Read) -> io::Result<Fingerprint> {
+    let mut hash = Sha256::new();
+    io::copy(&mut reader, &mut hash)?;
+    Ok(hash.finalize().into())
+}
+
+pub(crate) fn inspect(file: &File) -> io::Result<Stamp> {
+    let metadata = file.metadata()?;
+    if is_link(&metadata) {
+        return Err(unsafe_path("reparse point or symlink"));
+    }
+    #[cfg(unix)]
+    let (identity, links) = {
+        use std::os::unix::fs::MetadataExt;
+        (Identity(metadata.dev(), metadata.ino()), metadata.nlink())
+    };
+    #[cfg(windows)]
+    let (identity, links) = {
+        use std::os::windows::io::AsRawHandle;
+        use windows::Win32::Foundation::HANDLE;
+        use windows::Win32::Storage::FileSystem::{
+            GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
+        };
+        let mut info = BY_HANDLE_FILE_INFORMATION::default();
+        // The File owns a live handle and info is writable for the duration of the call.
+        unsafe { GetFileInformationByHandle(HANDLE(file.as_raw_handle()), &mut info) }?;
+        (
+            Identity(
+                info.dwVolumeSerialNumber.into(),
+                (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow),
+            ),
+            info.nNumberOfLinks.into(),
+        )
+    };
+    Ok(Stamp {
+        identity,
+        links,
+        size: metadata.len(),
+        modified: metadata.modified()?,
+    })
+}
+
+fn unsafe_path(reason: &str) -> Error {
+    Error::new(ErrorKind::InvalidInput, reason)
+}
+
+fn open(path: &Path, directory: bool) -> io::Result<File> {
+    let metadata = fs::symlink_metadata(path)?;
+    if is_link(&metadata)
+        || if directory {
+            !metadata.is_dir()
+        } else {
+            !metadata.is_file()
+        }
+    {
+        return Err(unsafe_path("unsafe or unexpected filesystem object"));
+    }
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // OPEN_REPARSE_POINT; BACKUP_SEMANTICS permits directory handles.
+        options.custom_flags(0x00200000 | 0x02000000);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = options.open(path)?;
+    let metadata = file.metadata()?;
+    if is_link(&metadata)
+        || if directory {
+            !metadata.is_dir()
+        } else {
+            !metadata.is_file()
+        }
+    {
+        return Err(unsafe_path("filesystem object changed while opening"));
+    }
+    Ok(file)
+}
+
+pub(crate) fn open_file(path: &Path) -> io::Result<File> {
+    open(path, false)
+}
+
+/// Guard every canonical directory component, not just the final parent.
+#[derive(Debug)]
+pub(crate) struct DirectoryChain(Vec<(PathBuf, File, Identity)>);
+
+impl DirectoryChain {
+    pub(crate) fn capture(path: &Path) -> io::Result<Self> {
+        let mut chain = Vec::new();
+        for ancestor in path.ancestors().collect::<Vec<_>>().into_iter().rev() {
+            let file = open(ancestor, true)?;
+            let identity = inspect(&file)?.identity;
+            chain.push((ancestor.to_owned(), file, identity));
+        }
+        Ok(Self(chain))
+    }
+
+    pub(crate) fn check(&self) -> io::Result<()> {
+        for (path, _, identity) in &self.0 {
+            if inspect(&open(path, true)?)?.identity != *identity {
+                return Err(unsafe_path("directory identity changed; refresh and retry"));
+            }
+        }
+        Ok(())
+    }
+
+    fn leaf(&self) -> Identity {
+        self.0.last().expect("canonical directory has a root").2
+    }
+
+    pub(crate) fn open_source(
+        &self,
+        root: &Path,
+        key: &crate::context::RelativeKey,
+    ) -> io::Result<File> {
+        self.check()?;
+        let path = crate::file_ops::source_path(root, key)?;
+        #[cfg(unix)]
+        {
+            use std::ffi::CString;
+            use std::os::fd::{AsRawFd, FromRawFd};
+            use std::os::unix::ffi::OsStrExt;
+            let mut dir = self.0.last().unwrap().1.try_clone()?;
+            let mut parts = key.as_path().components().peekable();
+            while let Some(part) = parts.next() {
+                let name = CString::new(part.as_os_str().as_bytes())?;
+                let directory = parts.peek().is_some();
+                let flags = libc::O_RDONLY
+                    | libc::O_NOFOLLOW
+                    | libc::O_CLOEXEC
+                    | libc::O_NONBLOCK
+                    | if directory { libc::O_DIRECTORY } else { 0 };
+                // Each lookup is relative to a live directory handle and must
+                // not follow links, even if a checked pathname is swapped.
+                let fd = unsafe { libc::openat(dir.as_raw_fd(), name.as_ptr(), flags) };
+                if fd < 0 {
+                    let err = Error::last_os_error();
+                    return if err.raw_os_error() == Some(libc::ELOOP) {
+                        Err(unsafe_path("source became a symlink"))
+                    } else {
+                        Err(err)
+                    };
+                }
+                dir = unsafe { File::from_raw_fd(fd) };
+            }
+            if !dir.metadata()?.is_file() || inspect(&dir)? != inspect(&open_file(&path)?)? {
+                return Err(unsafe_path("source changed while opening"));
+            }
+            Ok(dir)
+        }
+        #[cfg(windows)]
+        {
+            let file = open_file(&path)?;
+            let resolved = final_path(&file)?;
+            if resolved != path.canonicalize()?
+                || !resolved.starts_with(root)
+                || resolved.components().any(is_git_component)
+            {
+                return Err(unsafe_path(
+                    "source handle resolved outside its expected path",
+                ));
+            }
+            Ok(file)
+        }
+    }
+}
+
+/// Do not let tempfile's path-based Drop unlink an unrelated replacement.
+/// As with publication itself, the final identity-check/unlink pair is not CAS.
+pub(crate) struct Temporary {
+    file: Option<NamedTempFile>,
+    parent: Arc<DirectoryChain>,
+}
+
+impl Temporary {
+    pub(crate) fn file(&self) -> &File {
+        self.file.as_ref().unwrap().as_file()
+    }
+
+    pub(crate) fn file_mut(&mut self) -> &mut File {
+        self.file.as_mut().unwrap().as_file_mut()
+    }
+
+    fn check(&self) -> io::Result<()> {
+        self.parent.check()?;
+        let temporary = self.file.as_ref().unwrap();
+        let stamp = inspect(temporary.as_file())?;
+        if stamp.links != 1 || inspect(&open_file(temporary.path())?)? != stamp {
+            return Err(unsafe_path("temporary export changed before publication"));
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Temporary {
+    fn drop(&mut self) {
+        if self.file.is_some() && self.check().is_ok() {
+            let owned = self.file.as_mut().unwrap();
+            owned.disable_cleanup(false);
+        }
+    }
+}
+
+#[cfg(windows)]
+fn final_path(file: &File) -> io::Result<PathBuf> {
+    use std::os::windows::{ffi::OsStringExt, io::AsRawHandle};
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::Storage::FileSystem::{GetFinalPathNameByHandleW, FILE_NAME_NORMALIZED};
+    let mut buffer = vec![0; 512];
+    loop {
+        let length = unsafe {
+            GetFinalPathNameByHandleW(
+                HANDLE(file.as_raw_handle()),
+                &mut buffer,
+                FILE_NAME_NORMALIZED,
+            )
+        } as usize;
+        if length == 0 {
+            return Err(Error::last_os_error());
+        }
+        if length < buffer.len() {
+            return Ok(std::ffi::OsString::from_wide(&buffer[..length]).into());
+        }
+        buffer.resize(length + 1, 0);
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct Destination {
+    path: PathBuf,
+    requested_parent: PathBuf,
+    parent: Arc<DirectoryChain>,
+    existing: Option<(File, Stamp, Fingerprint)>,
+    existing_path: Option<PathBuf>,
+    in_root: bool,
+}
+
+impl Destination {
+    pub(crate) fn classify(root: &DirectoryChain, requested: &Path) -> io::Result<Self> {
+        // Path::file_name/parent normalize away terminal separators and `/.`.
+        // Do not turn a directory-only spelling into permission to replace a file.
+        let separator = |&byte: &u8| byte == b'/' || (cfg!(windows) && byte == b'\\');
+        let terminal = requested
+            .as_os_str()
+            .as_encoded_bytes()
+            .rsplit(separator)
+            .next();
+        if matches!(terminal, Some(b"" | b"." | b"..")) {
+            return Err(unsafe_path(
+                "output must end in a filename, not a directory component",
+            ));
+        }
+        let name = requested
+            .file_name()
+            .ok_or_else(|| unsafe_path("missing output filename"))?;
+        crate::context::RelativeKey::new(Path::new(name))?;
+        if name.as_encoded_bytes().starts_with(TEMP_PREFIX.as_bytes()) {
+            return Err(unsafe_path("reserved temporary export filename"));
+        }
+        let requested_parent = requested
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."))
+            .to_owned();
+        let parent_path = requested_parent.canonicalize()?;
+        if parent_path.components().any(is_git_component)
+            || Path::new(name).components().any(is_git_component)
+        {
+            return Err(unsafe_path("cannot export into Git internals"));
+        }
+        let parent = Arc::new(DirectoryChain::capture(&parent_path)?);
+        let in_root = parent.0.iter().any(|(_, _, id)| *id == root.leaf());
+        let path = parent_path.join(name);
+        let existing = match fs::symlink_metadata(&path) {
+            Err(err) if err.kind() == ErrorKind::NotFound => None,
+            Err(err) => return Err(err),
+            Ok(_) => {
+                let mut file = open_file(&path)?;
+                let stamp = inspect(&file)?;
+                // A second link could be an ignored/pruned source. Do not try to
+                // enumerate the volume to prove otherwise.
+                if stamp.links != 1 {
+                    return Err(unsafe_path(
+                        "output has multiple hard links or an unknown link count",
+                    ));
+                }
+                let digest = if in_root {
+                    let mut reader = BufReader::new(&mut file);
+                    let mut bytes = Vec::new();
+                    if !matches!(reader.fill_buf()?.first(), Some(b'<' | b'*')) || {
+                        reader.read_to_end(&mut bytes)?;
+                        !verified_wrapper(&bytes)
+                    } {
+                        return Err(unsafe_path(
+                            "existing in-project output is not a verified wrapper artifact",
+                        ));
+                    }
+                    Sha256::digest(&bytes).into()
+                } else {
+                    fingerprint(&mut file)?
+                };
+                Some((file, stamp, digest))
+            }
+        };
+        let existing_path = existing.as_ref().map(|_| path.canonicalize()).transpose()?;
+        let output = Self {
+            path,
+            requested_parent,
+            parent,
+            existing,
+            existing_path,
+            in_root,
+        };
+        output.check()?;
+        Ok(output)
+    }
+
+    pub(crate) fn is_in_root(&self) -> bool {
+        self.in_root
+    }
+
+    pub(crate) fn is_chosen(&self, path: &Path) -> bool {
+        path == self.path || self.existing_path.as_deref() == Some(path)
+    }
+
+    pub(crate) fn check_source(&self, stamp: Stamp) -> io::Result<()> {
+        if self
+            .existing
+            .as_ref()
+            .is_some_and(|(_, old, _)| old.identity == stamp.identity)
+        {
+            return Err(unsafe_path("source and output identify the same file"));
+        }
+        Ok(())
+    }
+
+    fn check(&self) -> io::Result<()> {
+        self.parent.check()?;
+        if inspect(&open(&self.requested_parent.canonicalize()?, true)?)?.identity
+            != self.parent.leaf()
+        {
+            return Err(unsafe_path("output parent changed; refresh and retry"));
+        }
+        let same = match (&self.existing, fs::symlink_metadata(&self.path)) {
+            (None, Err(err)) if err.kind() == ErrorKind::NotFound => true,
+            (Some((_, old, digest)), Ok(_)) => {
+                let mut current = open_file(&self.path)?;
+                inspect(&current)? == *old
+                    && fingerprint(&mut current)? == *digest
+                    && inspect(&current)? == *old
+                    && inspect(&open_file(&self.path)?)? == *old
+            }
+            _ => false,
+        };
+        if !same {
+            return Err(unsafe_path(
+                "output changed since planning; refresh and retry",
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn temporary(&self) -> io::Result<Temporary> {
+        self.check()?;
+        let mut file = Builder::new()
+            .prefix(TEMP_PREFIX)
+            .tempfile_in(self.path.parent().unwrap())?;
+        file.disable_cleanup(true);
+        Ok(Temporary {
+            file: Some(file),
+            parent: Arc::clone(&self.parent),
+        })
+    }
+
+    pub(crate) fn publish(
+        mut self,
+        mut temporary: Temporary,
+        finalized: Stamp,
+        expected_bytes: Fingerprint,
+        cancel: &Cancellation,
+        verifying_temporary: impl FnOnce() -> io::Result<()>,
+    ) -> io::Result<()> {
+        temporary.check()?;
+        if inspect(temporary.file())? != finalized {
+            return Err(unsafe_path("temporary export changed after finalization"));
+        }
+        temporary.file_mut().rewind()?;
+        verifying_temporary()?;
+        if fingerprint(temporary.file_mut())? != expected_bytes {
+            return Err(unsafe_path(
+                "temporary export content changed after rendering",
+            ));
+        }
+        temporary.check()?;
+        if inspect(temporary.file())? != finalized {
+            return Err(unsafe_path("temporary export changed during verification"));
+        }
+        // Verify the destination after the potentially long temporary digest
+        // read, so a replacement during that read is not silently clobbered.
+        self.check()?;
+        cancel.check()?;
+        // tempfile uses an atomic replacing rename on Windows and Unix.
+        // No portable compare-and-replace rename exists for an existing name.
+        let file = temporary.file.take().unwrap();
+        let replacing = self.existing.is_some();
+        // MoveFileExW cannot replace an open target on Windows. Keep the
+        // verified handle pinned until now to avoid file-ID reuse during prep.
+        drop(self.existing.take());
+        let result = if replacing {
+            file.persist(&self.path)
+        } else {
+            file.persist_noclobber(&self.path)
+        };
+        match result {
+            Ok(_) => Ok(()),
+            Err(err) => {
+                temporary.file = Some(err.file);
+                Err(err.error)
+            }
+        }
+    }
+}
