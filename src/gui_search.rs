@@ -808,11 +808,9 @@ impl SearchPanel {
         if changed {
             self.invalidate_query(Some(controller));
         }
-        if search_now {
-            if self.query_error.is_none() && !self.query_text.trim().is_empty() {
-                self.submit_at = Some(Instant::now());
-                ctx.request_repaint();
-            }
+        if search_now && self.query_error.is_none() && !self.query_text.trim().is_empty() {
+            self.submit_at = Some(Instant::now());
+            ctx.request_repaint();
         }
         if let Some(error) = self.query_error.as_ref() {
             ui.colored_label(
@@ -1588,6 +1586,9 @@ fn result_selection_label(
     }
 }
 
+// Keep row rendering's model, view and action inputs explicit; a one-use
+// context bundle would obscure rather than simplify this bounded renderer.
+#[allow(clippy::too_many_arguments)]
 fn render_file_row(
     ui: &mut egui::Ui,
     row: &search::FileMatch,
@@ -1828,14 +1829,22 @@ fn truncate_text(text: &str, limit: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{catalog::tests::write, preferences::Preferences};
+    use crate::{
+        catalog::{tests::write, Operation},
+        preferences::Preferences,
+    };
     use std::{
         fs,
         path::{Path, PathBuf},
-        sync::mpsc,
+        sync::{mpsc, Mutex},
     };
 
     const TIMEOUT: Duration = Duration::from_secs(10);
+    const SCALE_SOURCE_FILES: usize = 10_000;
+    const SCALE_MATCHING_FILES: usize = 512;
+    const SCALE_PRUNED_FILES: usize = 1_000;
+    type CatalogOperationLog = Arc<Mutex<Vec<(Operation, PathBuf)>>>;
+    type CatalogHook = Box<dyn Fn(Operation, &Path) + Send + Sync>;
 
     struct Fixture {
         _temp: tempfile::TempDir,
@@ -1872,6 +1881,66 @@ mod tests {
                 write(&root, "large.txt", &content);
             }
 
+            Self::from_project(temp, root, None).0
+        }
+
+        fn scale() -> (Self, Duration, CatalogOperationLog) {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path().join("synthetic scale project");
+            fs::create_dir_all(root.join("src")).unwrap();
+            fs::write(
+                root.join("Cargo.toml"),
+                "[package]\nname = \"synthetic-scale\"\nversion = \"0.0.0\"\n",
+            )
+            .unwrap();
+
+            for group in 0..20 {
+                for segment in 0..10 {
+                    let directory = root.join(format!("src/group-{group:02}/segment-{segment:02}"));
+                    fs::create_dir_all(&directory).unwrap();
+                    for local in 0..50 {
+                        let index = group * 500 + segment * 50 + local;
+                        let contents = if index < SCALE_MATCHING_FILES {
+                            "repeat-token repeat-token needle\n"
+                        } else {
+                            "repeat-token repeat-token unrelated\n"
+                        };
+                        fs::write(directory.join(format!("file-{index:05}.rs")), contents).unwrap();
+                    }
+                }
+            }
+
+            for shard in 0..10 {
+                let directory = root.join(format!("target/deps/shard-{shard:02}"));
+                fs::create_dir_all(&directory).unwrap();
+                for local in 0..(SCALE_PRUNED_FILES / 10) {
+                    fs::write(
+                        directory.join(format!("generated-{local:04}.rs")),
+                        "repeat-token repeat-token needle\n",
+                    )
+                    .unwrap();
+                }
+            }
+
+            let canonical_root = root.canonicalize().unwrap();
+            let operations = Arc::new(Mutex::new(Vec::new()));
+            let trace = Arc::clone(&operations);
+            let hook = Box::new(move |operation, path: &Path| {
+                let relative = path
+                    .strip_prefix(&canonical_root)
+                    .map(Path::to_path_buf)
+                    .unwrap_or_else(|_| path.to_owned());
+                trace.lock().unwrap().push((operation, relative));
+            });
+            let (fixture, catalog_elapsed) = Self::from_project(temp, root, Some(hook));
+            (fixture, catalog_elapsed, operations)
+        }
+
+        fn from_project(
+            temp: tempfile::TempDir,
+            root: PathBuf,
+            catalog_hook: Option<CatalogHook>,
+        ) -> (Self, Duration) {
             let output = temp.path().join("synthetic-output.txt");
             let (send, wake) = mpsc::channel();
             let controller_wake = send.clone();
@@ -1883,6 +1952,10 @@ mod tests {
                 }),
             )
             .unwrap();
+            if let Some(hook) = catalog_hook {
+                controller.instrument_catalog_for_test(hook).unwrap();
+            }
+            let catalog_started = Instant::now();
             controller.load(root.clone(), &output);
             while controller.is_scanning() {
                 controller.poll(&output);
@@ -1896,22 +1969,28 @@ mod tests {
                 "{}",
                 controller.scan_status
             );
+            let catalog_elapsed = catalog_started.elapsed();
             controller.set_group(Some(Vec::new()));
 
             let ctx = egui::Context::default();
-            let search_wake = send;
+            let search_ctx = ctx.clone();
+            let search_wake = send.clone();
             let mut search = SearchPanel::new(Arc::new(move || {
+                search_ctx.request_repaint();
                 let _ = search_wake.send(());
             }));
             search.poll(&controller, &ctx);
-            Self {
-                _temp: temp,
-                controller,
-                search,
-                output,
-                wake,
-                ctx,
-            }
+            (
+                Self {
+                    _temp: temp,
+                    controller,
+                    search,
+                    output,
+                    wake,
+                    ctx,
+                },
+                catalog_elapsed,
+            )
         }
 
         fn run_query(&mut self, text: &str, mode: Mode) {
@@ -1957,6 +2036,116 @@ mod tests {
                 },
             );
         }
+    }
+
+    fn into_context_app(
+        fixture: Fixture,
+    ) -> (
+        super::super::ContextApp,
+        tempfile::TempDir,
+        mpsc::Receiver<()>,
+        egui::Context,
+        PathBuf,
+    ) {
+        let Fixture {
+            _temp,
+            controller,
+            search,
+            output,
+            wake,
+            ctx,
+        } = fixture;
+        let root = controller.root.as_ref().unwrap().path.clone();
+        let destination = output.display().to_string();
+        let app = super::super::ContextApp {
+            model: controller,
+            tree: crate::tree::FileTree::default(),
+            tree_widgets: Vec::new(),
+            settings_path: None,
+            settings_error: None,
+            path: root.display().to_string(),
+            submitted_text: None,
+            destination,
+            legacy_templates: crate::instruction_templates::LegacyTemplateSet::default(),
+            rich_templates: crate::instruction_templates::RichTemplateStore::default(),
+            selected_templates: Vec::new(),
+            template_variables: crate::instruction_templates::TemplateVariables::default(),
+            composed_instructions: crate::instruction_templates::ComposedInstructions::default(),
+            final_instructions: crate::instruction_templates::FinalInstructionState::default(),
+            add_template_choice: None,
+            template_search: String::new(),
+            template_preview: None,
+            template_action_status: None,
+            groups: Vec::new(),
+            next_group_id: 1,
+            group: None,
+            manage_templates: false,
+            manage_groups: false,
+            compact_tab: super::super::CompactTab::Files,
+            center_tab: super::super::CenterTab::Preview,
+            preview: crate::preview_job::PreviewState::default(),
+            package_page: 0,
+            duplicate_group: 0,
+            skip_diagnostics_page: 0,
+            group_can_save: true,
+            group_save_status: None,
+            legacy_presets_can_edit: true,
+            legacy_presets_can_save: true,
+            legacy_presets_save_status: None,
+            rich_templates_can_save: true,
+            rich_templates_save_status: None,
+            search,
+            context_feedback: None,
+            context_action_revision: 0,
+            editor_executable: None,
+            editor_status: None,
+            context_launch: None,
+        };
+        (app, _temp, wake, ctx, output)
+    }
+
+    fn files_frame(
+        app: &mut super::super::ContextApp,
+        ctx: &egui::Context,
+        size: egui::Vec2,
+    ) -> Duration {
+        let started = Instant::now();
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                focused: true,
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| app.files(ui));
+            },
+        );
+        started.elapsed()
+    }
+
+    fn search_frame(
+        app: &mut super::super::ContextApp,
+        ctx: &egui::Context,
+        size: egui::Vec2,
+    ) -> Duration {
+        let started = Instant::now();
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                focused: true,
+                ..Default::default()
+            },
+            |ctx| {
+                let search = &mut app.search;
+                let model = &mut app.model;
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    search.show_bar(ui, model, ctx);
+                    ui.separator();
+                    search.results_ui(ui, model);
+                });
+            },
+        );
+        started.elapsed()
     }
 
     #[test]
@@ -2513,5 +2702,255 @@ mod tests {
             .unwrap()
             .retry_file(&fixture.controller, &large)
             .is_err());
+    }
+
+    #[test]
+    fn m7_scale_fixture_measures_catalog_search_and_virtualized_views() {
+        let (fixture, catalog_elapsed, operations) = Fixture::scale();
+        let root = fixture
+            .controller
+            .root
+            .as_ref()
+            .expect("scale project was loaded")
+            .path
+            .clone();
+        let eligible = SCALE_SOURCE_FILES + 1; // the 10,000 Rust files and Cargo.toml
+        let eligible_files = fixture
+            .controller
+            .rows
+            .iter()
+            .filter(|entry| entry.kind == EntryKind::File && entry.state == EntryState::Admitted)
+            .count();
+        assert_eq!(eligible_files, eligible);
+        assert_eq!(fixture.controller.counts.admitted_files, eligible);
+        assert_eq!(fixture.controller.counts.pruned_directories, 1);
+        let pruned = key("target");
+        assert_eq!(
+            fixture
+                .controller
+                .rows
+                .iter()
+                .find(|entry| entry.key == pruned)
+                .map(|entry| entry.state),
+            Some(EntryState::Pruned),
+        );
+        assert_eq!(
+            fixture
+                .controller
+                .rows
+                .iter()
+                .filter(|entry| entry.key.as_path().starts_with(Path::new("target")))
+                .count(),
+            1,
+            "only the pruned root is cataloged; its 1,000 descendants are not"
+        );
+
+        let trace = operations.lock().unwrap();
+        let pruned_operations = trace
+            .iter()
+            .filter(|(_, path)| path.starts_with(Path::new("target")))
+            .count();
+        let enumerate_operations = trace
+            .iter()
+            .filter(|(operation, _)| *operation == Operation::Enumerate)
+            .count();
+        let read_operations = trace
+            .iter()
+            .filter(|(operation, _)| *operation == Operation::Read)
+            .count();
+        assert_eq!(pruned_operations, 0);
+        assert!(enumerate_operations > 20);
+        drop(trace);
+
+        // The source fixture contains two exact-content groups: 512 matching
+        // files and 9,488 non-matching files. Search terms are repeated both
+        // in the query and within each file.
+        let matching_bytes = fs::read(root.join("src/group-00/segment-00/file-00000.rs")).unwrap();
+        assert_eq!(
+            matching_bytes,
+            fs::read(root.join("src/group-01/segment-00/file-00500.rs")).unwrap()
+        );
+        let other_bytes = fs::read(root.join("src/group-01/segment-00/file-00512.rs")).unwrap();
+        assert_eq!(
+            other_bytes,
+            fs::read(root.join("src/group-19/segment-09/file-09999.rs")).unwrap()
+        );
+        assert_ne!(matching_bytes, other_bytes);
+
+        let (mut app, _temp, wake, ctx, _output) = into_context_app(fixture);
+        app.sync_tree();
+        let directories: Vec<_> = app
+            .model
+            .rows
+            .iter()
+            .filter(|entry| {
+                entry.kind == EntryKind::Directory && entry.state == EntryState::Admitted
+            })
+            .map(|entry| entry.key.clone())
+            .collect();
+        for directory in directories {
+            app.tree.toggle_expanded(&directory);
+        }
+        app.tree.prepare_projection();
+
+        let offscreen_folder = key("src/group-19/segment-09");
+        let folder_index = app
+            .tree
+            .projected_index(&offscreen_folder)
+            .expect("deep folder is in the expanded tree projection");
+        assert!(folder_index > SCALE_SOURCE_FILES * 9 / 10);
+        let tree_frame = files_frame(&mut app, &ctx, egui::vec2(1440.0, 820.0));
+        let tree_stats = app.tree.render_stats();
+        assert!(tree_stats.projected_rows >= SCALE_SOURCE_FILES);
+        assert_eq!(
+            tree_stats.rendered_rows,
+            tree_stats.rendered_end - tree_stats.rendered_start
+        );
+        assert!(tree_stats.rendered_rows < 64);
+        assert!(
+            !(tree_stats.rendered_start..tree_stats.rendered_end).contains(&folder_index),
+            "the selected folder is outside the rendered viewport"
+        );
+        let tree_rebuilds = tree_stats.projection_rebuilds;
+
+        let folder_files: BTreeSet<_> = app
+            .model
+            .rows
+            .iter()
+            .filter(|entry| {
+                entry.kind == EntryKind::File
+                    && entry.state == EntryState::Admitted
+                    && entry.key.as_path().starts_with(offscreen_folder.as_path())
+            })
+            .map(|entry| entry.key.clone())
+            .collect();
+        assert_eq!(folder_files.len(), 50);
+        app.model.choose_folder(offscreen_folder.clone(), true);
+        app.sync_tree();
+        assert_eq!(
+            app.tree.counts_for(&offscreen_folder).selected_files,
+            folder_files.len()
+        );
+        assert_eq!(app.model.selected_keys(), &folder_files);
+        let idle_tree_frame = files_frame(&mut app, &ctx, egui::vec2(720.0, 480.0));
+        assert_eq!(app.tree.render_stats().projection_rebuilds, tree_rebuilds);
+
+        app.search.query_text = "repeat-token repeat-token needle".into();
+        app.search.mode = Mode::AllTerms;
+        app.search.invalidate_query(Some(&app.model));
+        assert!(app.search.query_error.is_none());
+        app.search.submit_at = None;
+        let search_started = Instant::now();
+        app.search.submit(&app.model);
+        while app.search.job.as_ref().is_some_and(SearchJob::running) {
+            app.search.poll(&app.model, &ctx);
+            if app.search.job.as_ref().is_some_and(SearchJob::running) {
+                wake.recv_timeout(TIMEOUT)
+                    .expect("scale search worker did not wake");
+            }
+        }
+        app.search.poll(&app.model, &ctx);
+        let search_elapsed = search_started.elapsed();
+
+        let result = app
+            .search
+            .job
+            .as_ref()
+            .and_then(|job| job.results(&app.model))
+            .expect("complete scale search result");
+        assert!(result.complete(), "{result:?}");
+        assert_eq!(result.progress.candidates, eligible);
+        assert_eq!(result.progress.examined, eligible);
+        assert_eq!(result.progress.matching_files, SCALE_MATCHING_FILES);
+        assert_eq!(result.rows.len(), SCALE_MATCHING_FILES);
+        assert!(result
+            .rows
+            .iter()
+            .all(|row| row.match_count == 3 && row.matched_terms == 2));
+        let last_match = result.rows.last().unwrap().key.clone();
+
+        let search_frame_time = search_frame(&mut app, &ctx, egui::vec2(1440.0, 900.0));
+        let result_rows = app.search.projection.rows.len();
+        let result_range = app.search.projection.rendered.clone();
+        let result_rebuilds = app.search.projection.rebuilds;
+        assert_eq!(result_rows, SCALE_MATCHING_FILES);
+        assert!(result_range.len() < 64);
+        let last_match_row = app
+            .search
+            .projection
+            .rows
+            .iter()
+            .position(|row| {
+                matches!(
+                    row,
+                    ResultRow::File(index)
+                        if app.search.job.as_ref().unwrap().results(&app.model).unwrap().rows[*index].key
+                            == last_match
+                )
+            })
+            .expect("last result is projected");
+        assert!(!result_range.contains(&last_match_row));
+
+        let all_result_keys = app.search.projection.eligible_keys.clone();
+        assert_eq!(all_result_keys.len(), SCALE_MATCHING_FILES);
+        let mut preview = None;
+        app.search.apply_ui_actions(
+            &mut app.model,
+            vec![UiAction::Apply {
+                action: Action::Add,
+                keys: all_result_keys,
+                all_admitted: false,
+            }],
+            &mut preview,
+        );
+        assert!(app.model.selected(&last_match));
+        assert_eq!(
+            app.model.selection_count(),
+            folder_files.len() + SCALE_MATCHING_FILES
+        );
+        app.sync_tree();
+        assert_eq!(
+            app.tree.counts_for(&key("src")).selected_files,
+            folder_files.len() + SCALE_MATCHING_FILES
+        );
+
+        for size in [egui::vec2(720.0, 480.0), egui::vec2(720.0, 480.0)] {
+            let _ = files_frame(&mut app, &ctx, size);
+            let _ = search_frame(&mut app, &ctx, size);
+        }
+        let final_tree_stats = app.tree.render_stats();
+        assert_eq!(final_tree_stats.projection_rebuilds, tree_rebuilds);
+        assert_eq!(app.search.projection.rebuilds, result_rebuilds);
+
+        println!(
+            concat!(
+                "M7-A scale (headless egui, not a native UI run): ",
+                "{} admitted files (10,000 Rust + Cargo.toml), ",
+                "{} files under pruned target; catalog={:.2} ms, ",
+                "search={:.2} ms; catalog operations={}/{} enumerate/read, ",
+                "pruned operations={}; tree projection={} rows, ",
+                "rendered={} rows, cached idle rebuilds={}, frame={:.2} ms; ",
+                "search projection={} rows, rendered={} rows, cached idle rebuilds={}, ",
+                "frame={:.2} ms; offscreen folder selected={}, offscreen search bulk selected={}"
+            ),
+            eligible,
+            SCALE_PRUNED_FILES,
+            catalog_elapsed.as_secs_f64() * 1000.0,
+            search_elapsed.as_secs_f64() * 1000.0,
+            enumerate_operations,
+            read_operations,
+            pruned_operations,
+            final_tree_stats.projected_rows,
+            final_tree_stats.rendered_rows,
+            final_tree_stats.projection_rebuilds - tree_rebuilds,
+            tree_frame.as_secs_f64() * 1000.0,
+            result_rows,
+            app.search.projection.rendered.len(),
+            app.search.projection.rebuilds - result_rebuilds,
+            search_frame_time.as_secs_f64() * 1000.0,
+            folder_files.len(),
+            SCALE_MATCHING_FILES
+        );
+        let _ = idle_tree_frame;
     }
 }

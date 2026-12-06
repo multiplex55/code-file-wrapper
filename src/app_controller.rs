@@ -208,6 +208,16 @@ impl Controller {
         })
     }
 
+    #[cfg(test)]
+    pub(crate) fn instrument_catalog_for_test(
+        &mut self,
+        hook: impl Fn(crate::catalog::Operation, &Path) + Send + Sync + 'static,
+    ) -> io::Result<()> {
+        let wake = Arc::clone(&self.wake);
+        self.catalog = CatalogJob::with_hook_for_test(move || wake(), hook)?;
+        Ok(())
+    }
+
     pub fn changed(&mut self) {
         self.draft += 1;
         if let Some((_, _, job)) = &self.preview_job {

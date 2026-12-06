@@ -1,8 +1,8 @@
 # 🗂️ **Code File Wrapper**
 
 <p align="center">
-  <b>Wrap your code files inside XML-style tags effortlessly! 🚀</b> <br>
-  <i>Includes GUI mode, clipboard support, recursion, preset commands, and more!</i>
+  <b>Prepare a focused, local source context for your next coding task. 🚀</b> <br>
+  <i>Search, inspect, select, and package project files in a persistent desktop window—or use the compatible CLI.</i>
 </p>
 
 <p align="center">
@@ -24,17 +24,15 @@
 
 ## ✨ Features  
 
-✅ Wraps code files in clean XML-style tags based on relative paths  
-✅ File extension filtering (`.rs`, `.json`, `.lua`, `.ahk`, etc.)  
-✅ 🔧 GUI-based File Type Group Manager (create/edit/delete extension sets)  
-✅ Modern GUI with native folder picker and filetype selector  
-✅ Recursive folder traversal (optional)  
-✅ Folder exclusion rules (e.g., `.git`, `target`)  
-✅ Additional command section + preset text insertion  
-✅ Clipboard copy support (UTF-16 Windows clipboard)  
-✅ Preset manager to create/edit reusable instruction blocks  
-✅ Uses `eframe` + `egui` for fast native GUI  
-✅ Optimized for AI prompt pipelines and full-project context packing  
+✅ Persistent native GUI with project tree, source preview, repository search, package preview, and explicit Generate actions
+✅ Search content, phrases, filenames, relative paths, regular expressions, multiple terms, and Rust declarations
+✅ Add matching files or deliberate excerpts without selecting anything just by typing a query
+✅ Virtualized tree and search results; folder and result actions include eligible offscreen entries
+✅ Fact-based project summaries, duplicate analysis, Rust detail modes, original-line annotations, and reusable task instructions
+✅ Safe defaults for common build/dependency exclusions, project `.gitignore` rules, protected filenames, and generated outputs
+✅ Legacy CLI, profiles, tagged output, file-type groups, and literal presets remain available
+✅ Shared generation and rendering foundation for GUI and CLI
+✅ Local, provider-independent operation: no AI service, source upload, telemetry, or source modification
 
 ---
 
@@ -59,7 +57,7 @@ cargo build --release
 | `eframe`        | Native GUI framework                        |
 | `rfd`           | Native file/folder picker                   |
 | `clipboard-win` | Clipboard access (Windows-only)             |
-| `windows`       | Win32 bindings (`GetCursorPos`, etc.)       |
+| `windows`       | Win32 filesystem and file-manager integration |
 | `serde`         | JSON serialization for preset + filetypes   |
 
 ---
@@ -80,12 +78,57 @@ code-file-wrapper gui
 ```
 
 ### GUI Actions  
-- Select directory containing source files  
-- Choose or manage filetype groups (Rust, JSON, Web, etc.)  
-- Enable recursion and ignore folders if needed  
-- Add manual instructions or select a preset  
-- The output field defaults to `tags_output.txt`; edit it to write to any non-directory output path
-- Optionally copies output to your clipboard  
+- Load a project by entering a path, using the native folder picker, dropping a folder, or reopening a recent directory
+- Browse an interactive tree and read-only preview; individual supporting or extensionless files can be selected
+- Search the eligible project independently of the tree filter and current selection
+- Compose task instructions, inspect the assembled package, and explicitly **Generate** or **Generate & Copy**
+- The destination defaults to `tags_output.txt` relative to the launch directory; the window stays open for another iteration
+
+### GUI Defaults
+
+The GUI is a single-project context builder, not a multi-repository workspace. Its recommendations and formatting defaults are deliberately separate from legacy CLI/profile behavior.
+
+| Setting | GUI default |
+| --- | --- |
+| Project selection | Auto-detected source and useful supporting files; manual file and folder choices remain independent |
+| Discovery | Recursive background discovery |
+| Exclusions | Smart recommendations and project `.gitignore` rules enabled |
+| Project summary | Standard |
+| Source detail | Full source; original-line annotations off |
+| Duplicate analysis | Analyze exact duplicates among selected files; omission off |
+| Repository search | Literal content across the entire eligible project; whole-file coverage |
+| Excerpt radius | 20 surrounding lines on each side when excerpt selection is enabled |
+| Recent projects | Up to 20 successfully loaded roots |
+
+Searching, filtering, sorting, collapsing, or scrolling does not change selection. Search results are added or used to replace selection only after an explicit selection action. Folder operations and “all filtered results” apply to their complete eligible model sets, not only the rows currently visible.
+
+### Search, Detail Modes, and Limits
+
+Search modes include literal content, exact phrase, filename, relative path, regular expression, all/any terms, and Rust declaration/identifier search. A normal literal query containing spaces remains one phrase. Rust symbol results classify local declarations and show textual identifier occurrences; they do not resolve callers or references. Other languages and unsupported Rust syntax use a labeled text fallback.
+
+| Capability | Supported behavior |
+| --- | --- |
+| Full source / Path only | Available for eligible readable text / files, respectively |
+| Compact / Code outline / Public interface | Syntax-aware Rust (`.rs`) support; unsupported or malformed syntax visibly falls back to Full |
+| Excerpts | Full, Compact, or Path only; ranges retain original lines and a source fingerprint |
+| Project dependency detail | Bounded declarations from `Cargo.toml` and `package.json`; not a resolved dependency graph |
+
+Project summaries can be Disabled, Compact, Standard, or Detailed. Compact mode removes only blank lines between Rust items when safe; Outline and Public interface are syntax-based views with explicit omissions and Full-source fallback when unsupported. Public interface is not compiler-resolved visibility or an ABI guarantee.
+
+Search and preview are bounded rather than whole-repository source caches: the default per-file content-search and preview limit is 256 KiB, an explicit one-file retry can search up to 8 MiB, and one query reads at most 128 MiB in total. A search examines at most 50,000 candidates, returns at most 2,000 matching files, and keeps at most 24 occurrence snippets per file. Regex matching skips lines over 8 KiB; queries are limited to 4,096 bytes and 16 distinct terms. Skipped, capped, interrupted, or unreadable inputs are reported as incomplete rather than as “no match.” These are implementation bounds, not performance guarantees.
+
+### Local Safety and Compatibility
+
+- Project manifests and repository instructions are treated as data; the application never executes them, edits source, calls an AI provider, or uploads source. Export and clipboard actions are initiated locally by the user.
+- Common dependency/build/cache trees are pruned using project evidence and exclusion rules. Git internals, unsafe paths, symbolic links, junctions/reparse points, known artifacts, and likely credential filenames are protected by non-ordinary-override checks. Searching known excluded content requires explicit confirmation, remains search-only, and never recursively opens a pruned subtree.
+- Protected filename checks (for example `.env` and private-key names/extensions) are safeguards, not secret detection. An example environment file may still contain sensitive values; review selected content before sharing it.
+- The app validates source/output identities, excludes known outputs from discovery/search, and writes a complete result through a temporary sibling before publication. It does not intentionally overwrite a source or publish a partial package. Filesystem identity checks cannot eliminate races with an external process changing paths during an operation, especially on network or unusual filesystems.
+- Discovery, search, preview, and export run off the UI thread with bounded event/result handling. The catalog retains project metadata, not a copy of every source body. Cancellation is cooperative and an individual operating-system filesystem call may not be interruptible.
+- Invalid UTF-8, binary, oversized, changed, or unreadable content is not silently decoded or treated as complete. Review the displayed skip reasons and completeness status before relying on a package.
+
+The GUI stores recents/window preferences in a versioned per-user settings file (`%LOCALAPPDATA%\code-file-wrapper\gui-v1.json` on Windows, or `$XDG_CONFIG_HOME/code-file-wrapper/gui-v1.json` / `~/.config/code-file-wrapper/gui-v1.json` on Linux). Rich GUI templates have a separate `rich-templates-v1.json` in the same directory. Legacy `filetypes.json`, `presets.json`, and `profiles.json` remain relative to the launch working directory; opening another project does not change the working directory or relocate those files.
+
+The CLI remains a legacy-compatible adapter: a run still requires `--file-type` or `--ext`, recursion remains opt-in, and `--ignore` retains its basename-based behavior. The GUI's Auto selection, recursive discovery, summary, detail, and search defaults do not silently change saved CLI profiles or legacy tagged output.
 
 ### CLI Examples
 
@@ -136,7 +179,7 @@ code-file-wrapper run --dir . --file-type Rust --recursive --copy
 ### Default Output Behavior
 
 - No arguments launches the GUI: `code-file-wrapper`.
-- The GUI output field starts as `tags_output.txt`, and you can replace it with a custom file path before clicking **OK**.
+- The GUI destination starts as `tags_output.txt`; choose **Generate** or **Generate & Copy** to create an output. Closing the window does not generate.
 - The CLI `run` subcommand defaults `--output` to `tags_output.txt`.
 - Both GUI and CLI reject an output path that already points to a directory; use a filename instead.
 
@@ -215,28 +258,27 @@ The tradeoff is that launching the GUI build directly on Windows may show a cons
 
 ### Architecture
 
-The application has one shared generation path for both interactive and scripted use:
+The GUI keeps project, selection, search, preview, and last-successful-output state in one window. Catalog discovery and source-heavy operations run in background jobs; search/tree filters and rendered viewports do not define the selected file set.
 
-- The GUI gathers selections, then `main.rs` builds a `TagGenerationRequest`.
-- The CLI parses `code-file-wrapper run ...`, then `cli.rs` builds a `TagGenerationRequest`.
-- Both flows call `generate_tag_output` in `src/generation.rs`.
-- `src/file_ops.rs` only scans directories and writes/appends files; it does not parse CLI arguments, run GUI dialogs, or own output-path defaults.
+The CLI and GUI have different selection adapters but share generation planning and rendering:
+
+- The GUI builds an explicit root-relative file selection from its catalog and user choices.
+- The CLI/profile adapter preserves extension groups, opt-in recursion, basename ignores, and legacy output behavior.
+- Both flows use the shared planning and rendering code in `src/generation.rs`; preview and export use the same renderer for a frozen request.
+- `src/file_ops.rs`, `src/source_read.rs`, and `src/publication.rs` provide guarded reads and safe output publication. No project source is modified.
 
 ```mermaid
 graph TD;
     A[Start] --> B{Entry point}
-    B -->|No args or gui| C[GUI selections]
-    B -->|run| D[CLI arguments]
-    C --> E[Build TagGenerationRequest]
-    D --> E
-    E --> F[generate_tag_output]
-    F --> G[file_ops scans selected files]
-    G --> H[file_ops writes selected output file]
-    H --> I[Append Presets + Additional Commands]
-    I --> J{Copy to Clipboard?}
-    J -->|Yes| K[Copy Output]
-    J -->|No| L[Return Summary]
-    K --> L
+    B -->|GUI| C[Catalog and explicit selection]
+    C --> D[Repository search and preview]
+    B -->|CLI/profile| E[Legacy extension request adapter]
+    D --> F[Shared plan and renderer]
+    E --> F
+    F --> G[Preview or temporary-sibling publication]
+    G --> H{Requested secondary action}
+    H -->|Copy| I[Local clipboard]
+    H -->|Open| J[Local file/folder action]
 ```
 
 ---

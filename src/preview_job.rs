@@ -130,6 +130,9 @@ pub(crate) struct PreviewState {
 }
 
 impl PreviewState {
+    // These independently revisioned snapshot inputs stay explicit so callers
+    // cannot accidentally pass a mixed or stale preview context as one bundle.
+    #[allow(clippy::too_many_arguments)]
     pub fn sync(
         &mut self,
         root: Option<&ResolvedRoot>,
@@ -800,7 +803,7 @@ mod tests {
         let root_path = temp.path().join("project");
         fs::create_dir(&root_path)?;
         let file_path = root_path.join("invalid.txt");
-        fs::write(&file_path, &[b'o', b'k', 0xff])?;
+        fs::write(&file_path, [b'o', b'k', 0xff])?;
         let root = resolved_root(&root_path);
         let original_entry = entry(&root, "invalid.txt");
         assert_eq!(

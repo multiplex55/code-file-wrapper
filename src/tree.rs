@@ -3,9 +3,10 @@ use crate::{
     catalog::{Entry, EntryKind, EntryState},
     context::RelativeKey,
 };
+#[cfg(test)]
+use std::ops::Range;
 use std::{
     collections::{BTreeMap, BTreeSet},
-    ops::Range,
     path::Path,
 };
 
@@ -61,6 +62,7 @@ impl SelectionCounts {
     }
 }
 
+#[cfg(test)]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct RenderStats {
     pub projection_rebuilds: u64,
@@ -84,7 +86,7 @@ impl Node {
     fn is_directory(&self) -> bool {
         self.entry
             .as_ref()
-            .map_or(true, |entry| entry.kind == EntryKind::Directory)
+            .is_none_or(|entry| entry.kind == EntryKind::Directory)
     }
 }
 
@@ -110,6 +112,7 @@ pub(crate) struct FileTree {
     selected_snapshot: BTreeSet<RelativeKey>,
     complete: bool,
     totals: SelectionCounts,
+    #[cfg(test)]
     render_stats: RenderStats,
 }
 
@@ -259,6 +262,7 @@ impl FileTree {
         self.projection_dirty = true;
     }
 
+    #[cfg(test)]
     pub fn is_expanded(&self, key: &RelativeKey) -> bool {
         if self.filter_query.is_empty() {
             self.expanded.contains(key)
@@ -285,10 +289,12 @@ impl FileTree {
         self.complete
     }
 
+    #[cfg(test)]
     pub fn render_stats(&self) -> RenderStats {
         self.render_stats
     }
 
+    #[cfg(test)]
     pub fn record_rendered_range(&mut self, range: Range<usize>) {
         let start = range.start.min(self.projection.len());
         let end = range.end.min(self.projection.len()).max(start);
@@ -433,10 +439,13 @@ impl FileTree {
             .enumerate()
             .map(|(index, row)| (row.key.clone(), index))
             .collect();
-        self.render_stats.projection_rebuilds =
-            self.render_stats.projection_rebuilds.saturating_add(1);
-        self.render_stats.topology_nodes = self.nodes.len();
-        self.render_stats.projected_rows = self.projection.len();
+        #[cfg(test)]
+        {
+            self.render_stats.projection_rebuilds =
+                self.render_stats.projection_rebuilds.saturating_add(1);
+            self.render_stats.topology_nodes = self.nodes.len();
+            self.render_stats.projected_rows = self.projection.len();
+        }
     }
 
     fn append_unfiltered(&mut self, key: &RelativeKey, depth: usize) {
@@ -540,7 +549,7 @@ fn node_matches(path: &Path, query: &str) -> bool {
 mod tests {
     use super::*;
     use crate::{catalog_policy::Reason, detection::RowDetection};
-    use std::{path::PathBuf, time::SystemTime};
+    use std::time::SystemTime;
 
     fn key(path: &str) -> RelativeKey {
         RelativeKey::new(Path::new(path)).unwrap()
@@ -862,6 +871,9 @@ mod tests {
         tree.sync(1, 1, &rows, &selected, 1, true);
         assert_eq!(tree.totals().eligible_files, 1);
         assert_eq!(tree.totals().selected_files, 1);
-        assert!(visible(&mut tree)[0].key.as_path() == PathBuf::from("extensionless"));
+        assert_eq!(
+            visible(&mut tree)[0].key.as_path(),
+            Path::new("extensionless")
+        );
     }
 }

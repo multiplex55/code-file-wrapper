@@ -41,6 +41,14 @@ impl CatalogJob {
         Self::start(wake, Arc::new(|_, _| {}))
     }
 
+    #[cfg(test)]
+    pub(crate) fn with_hook_for_test(
+        wake: impl Fn() + Send + 'static,
+        hook: impl Fn(Operation, &Path) + Send + Sync + 'static,
+    ) -> io::Result<Self> {
+        Self::start(wake, Arc::new(hook))
+    }
+
     fn start(wake: impl Fn() + Send + 'static, hook: Arc<Hook>) -> io::Result<Self> {
         let shared = Arc::new(Shared::default());
         let worker = Arc::clone(&shared);

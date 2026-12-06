@@ -448,6 +448,9 @@ impl Matcher {
         }
     }
 
+    // Keep the modulo checks compatible with the existing Rust 1.82-era
+    // standard-library API surface instead of requiring usize::is_multiple_of.
+    #[allow(clippy::manual_is_multiple_of)]
     fn matches(
         &self,
         entry: &Entry,
@@ -570,15 +573,12 @@ impl Matcher {
                 .map(|regex| regex.find_iter(text))
                 .collect();
             let mut next: Vec<_> = iterators.iter_mut().map(Iterator::next).collect();
-            loop {
-                let Some(hit) = next
-                    .iter()
-                    .flatten()
-                    .min_by_key(|m| (m.start(), m.end()))
-                    .copied()
-                else {
-                    break;
-                };
+            while let Some(hit) = next
+                .iter()
+                .flatten()
+                .min_by_key(|m| (m.start(), m.end()))
+                .copied()
+            {
                 if visits % 256 == 0 {
                     cancel.check()?;
                 }
@@ -653,6 +653,9 @@ pub(crate) fn run(
     })
 }
 
+// Keep the modulo checkpoint compatible with the existing Rust 1.82-era API
+// surface instead of requiring usize::is_multiple_of.
+#[allow(clippy::manual_is_multiple_of)]
 fn run_inner(request: Request, cancel: &Cancellation, mut notify: impl FnMut(Progress)) -> Results {
     let mut result = Results {
         revision: request.revision,

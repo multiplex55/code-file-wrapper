@@ -111,6 +111,7 @@ struct TreeWidgetFocus {
     id: egui::Id,
     key: RelativeKey,
     project_epoch: u64,
+    #[cfg(test)]
     rect: egui::Rect,
 }
 
@@ -1312,6 +1313,7 @@ impl ContextApp {
             } else {
                 ui.label("No files or folders match this tree filter.");
             }
+            #[cfg(test)]
             self.tree.record_rendered_range(0..0);
             self.reconcile_tree_focus(ui.ctx(), Vec::new());
             return;
@@ -1320,7 +1322,7 @@ impl ContextApp {
         let mut actions = Vec::new();
         let mut rendered_widgets = Vec::new();
         let editor_configured = self.editor_executable.is_some();
-        let rendered_range = {
+        let _rendered_range = {
             let visible = self.tree.visible_rows();
             let tree = &self.tree;
             let model = &self.model;
@@ -1681,20 +1683,17 @@ impl ContextApp {
                                                 }
                                             });
                                         }
-                                        if row.directory {
-                                            if menu
+                                        if row.directory
+                                            && menu
                                                 .add_enabled(
                                                     directory_entry,
                                                     egui::Button::new("Search within directory…"),
                                                 )
                                                 .clicked()
-                                            {
-                                                actions.push(TreeAction::Focus(row.key.clone()));
-                                                actions.push(TreeAction::SearchScope(
-                                                    row.key.clone(),
-                                                ));
-                                                menu.close_menu();
-                                            }
+                                        {
+                                            actions.push(TreeAction::Focus(row.key.clone()));
+                                            actions.push(TreeAction::SearchScope(row.key.clone()));
+                                            menu.close_menu();
                                         }
                                     });
                                     if tree.focused() == Some(&row.key) {
@@ -1719,8 +1718,9 @@ impl ContextApp {
             );
             scroll_output
         };
+        #[cfg(test)]
         self.tree
-            .record_rendered_range(rendered_range.inner.clone());
+            .record_rendered_range(_rendered_range.inner.clone());
         if pending_scroll_key.is_some() {
             self.tree.clear_scroll_target();
         }
@@ -2022,11 +2022,12 @@ impl ContextApp {
                 if let Some(notice) = &self.preview.jump_notice {
                     ui.colored_label(ui.visuals().warn_fg_color, notice);
                 }
-                if entry.kind == EntryKind::File && entry.state == EntryState::Admitted {
-                    if ui.button("Retry preview").clicked() {
-                        self.preview.retry();
-                        self.sync_preview_target(ui.ctx());
-                    }
+                if entry.kind == EntryKind::File
+                    && entry.state == EntryState::Admitted
+                    && ui.button("Retry preview").clicked()
+                {
+                    self.preview.retry();
+                    self.sync_preview_target(ui.ctx());
                 }
             }
         }
@@ -2942,6 +2943,7 @@ fn track_tree_widget(
         id: response.id,
         key: key.clone(),
         project_epoch,
+        #[cfg(test)]
         rect: response.rect,
     });
 }

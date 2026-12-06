@@ -401,7 +401,7 @@ mod tests {
                 job.apply(&mut f.app, Action::Add, Target::AllAdmitted),
                 Ok(1)
             );
-            assert_eq!(f.app.search_choice(file).unwrap().1, true);
+            assert!(f.app.search_choice(file).unwrap().1);
         }
         assert_eq!(
             f.app.selected_keys(),

@@ -454,7 +454,7 @@ pub(crate) fn represent(
                 fragments,
                 &mut result.stats.after,
                 &mut last_counted,
-                &line_at,
+                line_at,
                 cursor..from,
             );
             fragments.push(label(&format!(
@@ -473,7 +473,7 @@ pub(crate) fn represent(
             fragments,
             &mut result.stats.after,
             &mut last_counted,
-            &line_at,
+            line_at,
             cursor..end,
         );
     }

@@ -648,7 +648,7 @@ fn is_documentation(path: &Path) -> bool {
             actual.eq_ignore_ascii_case(prefix)
                 && bytes
                     .get(prefix.len())
-                    .map_or(true, |next| matches!(*next, b'.' | b'-' | b'_'))
+                    .is_none_or(|next| matches!(*next, b'.' | b'-' | b'_'))
         })
     });
     let in_docs_directory = path.components().any(|component| {
@@ -659,7 +659,7 @@ fn is_documentation(path: &Path) -> bool {
             || name.as_encoded_bytes().eq_ignore_ascii_case(b"doc")
     });
     (has_doc_name || in_docs_directory)
-        && path.extension().map_or(true, |extension| {
+        && path.extension().is_none_or(|extension| {
             [
                 b"md".as_slice(),
                 b"markdown",

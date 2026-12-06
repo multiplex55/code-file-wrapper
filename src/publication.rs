@@ -79,11 +79,22 @@ impl PreviewBudget {
 }
 
 pub(crate) fn read_chunks(
+    reader: impl Read,
+    cancel: &Cancellation,
+    budget: Option<&PreviewBudget>,
+    consume: impl FnMut(&[u8]),
+) -> io::Result<()> {
+    read_chunks_with_first_chunk_hook(reader, cancel, budget, consume, || Ok(()))
+}
+
+fn read_chunks_with_first_chunk_hook(
     mut reader: impl Read,
     cancel: &Cancellation,
     budget: Option<&PreviewBudget>,
     mut consume: impl FnMut(&[u8]),
+    after_first_chunk: impl FnOnce() -> io::Result<()>,
 ) -> io::Result<()> {
+    let mut after_first_chunk = Some(after_first_chunk);
     let mut chunk = [0; 16 * 1024];
     let mut file_bytes = 0;
     loop {
@@ -106,6 +117,9 @@ pub(crate) fn read_chunks(
             budget.charge(read)?;
         }
         consume(&chunk[..read]);
+        if let Some(after_first_chunk) = after_first_chunk.take() {
+            after_first_chunk()?;
+        }
     }
 }
 
@@ -114,8 +128,23 @@ pub(crate) fn fingerprint_checked(
     cancel: &Cancellation,
     budget: Option<&PreviewBudget>,
 ) -> io::Result<Fingerprint> {
+    fingerprint_checked_with_hook(reader, cancel, budget, || Ok(()))
+}
+
+fn fingerprint_checked_with_hook(
+    reader: impl Read,
+    cancel: &Cancellation,
+    budget: Option<&PreviewBudget>,
+    after_first_chunk: impl FnOnce() -> io::Result<()>,
+) -> io::Result<Fingerprint> {
     let mut hash = Sha256::new();
-    read_chunks(reader, cancel, budget, |chunk| hash.update(chunk))?;
+    read_chunks_with_first_chunk_hook(
+        reader,
+        cancel,
+        budget,
+        |chunk| hash.update(chunk),
+        after_first_chunk,
+    )?;
     Ok(hash.finalize().into())
 }
 
@@ -322,8 +351,9 @@ impl Temporary {
 impl Drop for Temporary {
     fn drop(&mut self) {
         if self.file.is_some() && self.check().is_ok() {
-            let owned = self.file.as_mut().unwrap();
-            owned.disable_cleanup(false);
+            if let Some(owned) = self.file.as_mut() {
+                owned.disable_cleanup(false);
+            }
         }
     }
 }
@@ -536,15 +566,23 @@ impl Destination {
         finalized: Stamp,
         expected_bytes: Fingerprint,
         cancel: &Cancellation,
-        verifying_temporary: impl FnOnce() -> io::Result<()>,
+        after_first_verification_chunk: impl FnOnce() -> io::Result<()>,
     ) -> io::Result<PublishedArtifact> {
         temporary.check()?;
         if inspect(temporary.file())? != finalized {
             return Err(unsafe_path("temporary export changed after finalization"));
         }
         temporary.file_mut().rewind()?;
-        verifying_temporary()?;
-        if fingerprint(temporary.file_mut())? != expected_bytes {
+        // Hash the temporary through the cancellation-aware reader. Keep the
+        // injection point after a real digest chunk so tests can cancel or
+        // change the destination during verification, not before it starts.
+        if fingerprint_checked_with_hook(
+            temporary.file_mut(),
+            cancel,
+            None,
+            after_first_verification_chunk,
+        )? != expected_bytes
+        {
             return Err(unsafe_path(
                 "temporary export content changed after rendering",
             ));

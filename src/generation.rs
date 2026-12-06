@@ -646,8 +646,8 @@ fn render_pass<'a>(
         aliases,
         ..Default::default()
     };
-    let mut candidates: BTreeMap<(Fingerprint, usize), Vec<(Stamp, Vec<&RelativeKey>)>> =
-        BTreeMap::new();
+    type CandidateGroup<'a> = Vec<(Stamp, Vec<&'a RelativeKey>)>;
+    let mut candidates: BTreeMap<(Fingerprint, usize), CandidateGroup<'_>> = BTreeMap::new();
     let mut manifests = BTreeMap::new();
     let budget = plan.preview_budget.as_ref();
     let record_skip = |detail: &mut PackageDetail, key: &RelativeKey, reason| {
@@ -2221,6 +2221,44 @@ mod tests {
         )?;
         assert_eq!(result.counts.files_written, 1);
         assert!(fs::read_to_string(output)?.contains("edited"));
+        Ok(())
+    }
+
+    #[test]
+    fn cancel_during_temp_verification_preserves_prior_output_and_cleans_temp() -> io::Result<()> {
+        let temp = tempdir()?;
+        let root = temp.path();
+        let output = root.join("context.txt");
+        fs::write(root.join("source.rs"), "original")?;
+        let req = request(root.into(), output.clone());
+        generate_tag_output(req.clone())?;
+        let saved = fs::read(&output)?;
+
+        fs::write(root.join("source.rs"), "x".repeat(64 * 1024))?;
+        let cancel = Cancellation::default();
+        let plan = prepare_plan(&req, &cancel, |_| {})?;
+        let mut cancelled_during_verification = false;
+        let error = publish_plan(
+            plan,
+            &cancel,
+            |_| {},
+            |step| {
+                if step == Boundary::VerifyTemporary {
+                    cancelled_during_verification = true;
+                    cancel.cancel();
+                }
+                Ok(())
+            },
+        )
+        .unwrap_err();
+
+        assert!(
+            cancelled_during_verification,
+            "temporary verification hook was not reached"
+        );
+        assert_eq!(error.kind(), ErrorKind::Interrupted);
+        assert_eq!(fs::read(&output)?, saved);
+        assert_eq!(fs::read_dir(root)?.count(), 2, "temporary sibling leaked");
         Ok(())
     }
 

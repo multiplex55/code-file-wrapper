@@ -242,7 +242,7 @@ fn same_path(left: &Path, right: &Path) -> bool {
         // spelling and Win32 case-insensitive spelling, never via lossy Unicode.
         let a: Vec<_> = left.as_os_str().encode_wide().collect();
         let b: Vec<_> = right.as_os_str().encode_wide().collect();
-        return unsafe { CompareStringOrdinal(&a, &b, true) }.0 == 2;
+        unsafe { CompareStringOrdinal(&a, &b, true) }.0 == 2
     }
     #[cfg(not(windows))]
     false
@@ -648,7 +648,7 @@ impl Scan<'_> {
             } else {
                 EntryKind::Other
             };
-            entry.bytes = metadata.is_file().then(|| metadata.len());
+            entry.bytes = metadata.is_file().then_some(metadata.len());
             entry.modified = metadata.modified().ok();
             let directory = entry.kind == EntryKind::Directory;
             if entry.kind == EntryKind::Other {

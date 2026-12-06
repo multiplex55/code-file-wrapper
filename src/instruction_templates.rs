@@ -88,6 +88,7 @@ impl LegacyTemplateSet {
         Self { entries, next_id }
     }
 
+    #[cfg(test)]
     pub(crate) fn entries(&self) -> &[LegacyTemplate] {
         &self.entries
     }
@@ -219,6 +220,7 @@ impl Default for RichTemplateStore {
 }
 
 impl RichTemplateStore {
+    #[cfg(test)]
     pub(crate) fn templates(&self) -> &[RichTemplate] {
         &self.templates
     }
@@ -231,6 +233,7 @@ impl RichTemplateStore {
         self.templates.iter().find(|template| template.id == id)
     }
 
+    #[cfg(test)]
     pub(crate) fn get_mut(&mut self, id: &str) -> Option<&mut RichTemplate> {
         self.templates.iter_mut().find(|template| template.id == id)
     }
@@ -788,6 +791,13 @@ impl FinalInstructionState {
     }
 }
 
+pub(crate) fn template_matches_search(template: &TemplateDefinition, query: &str) -> bool {
+    let query = query.trim().to_lowercase();
+    query.is_empty()
+        || template.name.to_lowercase().contains(&query)
+        || template.text.to_lowercase().contains(&query)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -861,12 +871,14 @@ mod tests {
             text: "legacy {{PROJECT_NAME}}".into(),
         }]);
         let legacy_id = TemplateId::Legacy(legacy.entries()[0].id);
-        let mut rich = RichTemplateStore::default();
-        rich.templates = vec![rich_template(
-            "rich-first",
-            "Same name",
-            "rich {{PROJECT_NAME}} for {{TASK_DESCRIPTION}}",
-        )];
+        let rich = RichTemplateStore {
+            templates: vec![rich_template(
+                "rich-first",
+                "Same name",
+                "rich {{PROJECT_NAME}} for {{TASK_DESCRIPTION}}",
+            )],
+            ..RichTemplateStore::default()
+        };
         let selected = vec![
             TemplateSelection {
                 id: TemplateId::Rich("rich-first".into()),
@@ -948,11 +960,13 @@ mod tests {
     #[test]
     fn duplicate_names_keep_distinct_stable_ids_and_requested_order() {
         let legacy = LegacyTemplateSet::from_presets(vec![]);
-        let mut rich = RichTemplateStore::default();
-        rich.templates = vec![
-            rich_template("first", "Duplicate", "first body"),
-            rich_template("second", "Duplicate", "second body"),
-        ];
+        let rich = RichTemplateStore {
+            templates: vec![
+                rich_template("first", "Duplicate", "first body"),
+                rich_template("second", "Duplicate", "second body"),
+            ],
+            ..RichTemplateStore::default()
+        };
         let selected = vec![
             TemplateSelection {
                 id: TemplateId::Rich("second".into()),
@@ -1134,11 +1148,4 @@ mod tests {
         );
         Ok(())
     }
-}
-
-pub(crate) fn template_matches_search(template: &TemplateDefinition, query: &str) -> bool {
-    let query = query.trim().to_lowercase();
-    query.is_empty()
-        || template.name.to_lowercase().contains(&query)
-        || template.text.to_lowercase().contains(&query)
 }
