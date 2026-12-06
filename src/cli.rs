@@ -19,6 +19,7 @@
 //! The CLI does not write tagged output directly. It builds a request, then `main.rs` passes that
 //! request to `generate_tag_output`, matching the GUI architecture and avoiding duplicate generation paths.
 
+use crate::context::SelectionPolicy;
 use crate::filetypes::{find_filetype_group, format_available_filetype_groups, FileTypeGroup};
 use crate::generation::TagGenerationRequest;
 use crate::presets::PresetCommand;
@@ -111,9 +112,11 @@ pub fn build_run_request(
         extensions_used: extensions.clone(),
         request: TagGenerationRequest {
             root_dir: args.dir,
-            extensions,
-            recursive: args.recursive,
-            ignored_folders: args.ignored_folders,
+            selection: SelectionPolicy::LegacyExtensions {
+                extensions,
+                recursive: args.recursive,
+                ignored_folders: args.ignored_folders,
+            },
             output_path: args.output,
             additional_commands,
             preset_texts,
@@ -357,7 +360,11 @@ mod tests {
         let built = build_run_request(args, &rust_group(), &[]).expect("request should build");
 
         assert_eq!(built.extensions_used, vec!["rs", "toml"]);
-        assert_eq!(built.request.extensions, vec!["rs", "toml"]);
+        assert!(matches!(
+            built.request.selection,
+            SelectionPolicy::LegacyExtensions { extensions, recursive: false, ignored_folders }
+                if extensions == ["rs", "toml"] && ignored_folders.is_empty()
+        ));
         assert_eq!(built.request.root_dir, temp.path());
         Ok(())
     }

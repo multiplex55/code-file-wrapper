@@ -1,38 +1,130 @@
-//! # File Operations Module
-//!
-//! Provides low-level filesystem helpers for scanning directories and writing tagged output files.
-//! Higher-level GUI/CLI orchestration lives in `generation`, `gui`, `cli`, and `main`; this module
-//! intentionally does not decide defaults, parse arguments, show dialogs, or choose generation paths.
-//!
-//! # Features
-//! - Recursively or non-recursively scan directories.
-//! - Filter files by allowed extensions.
-//! - Skip hidden or user-specified folders.
-//! - Wrap file contents in XML-style tags based on relative path.
-//! - Append instructional or command-based sections to whichever output file the caller supplies.
-//!
-//! # Key Functions
-//! - [`write_folder_tags`]: Creates/overwrites a caller-selected tagged output file.
-//! - [`write_folder_tags_recursive`]: Internal recursive helper for deep directory traversal.
-//! - [`append_additional_commands`]: Appends extra user-defined command blocks to a caller-selected file.
-//! - [`is_human_readable`]: Checks if a file has an allowed extension.
-//!
-//! # Output Behavior
-//! - Creates (or overwrites) the output file requested by the caller.
-//! - Each file is written in the format:
-//!   ```xml
-//!   <relative\path\to\file.rs>
-//!   // file content
-//!   </relative\path\to\file.rs>
-//!   ```
-//!
-//! # Notes
-//! - File paths are rendered in Windows-style even on other platforms.
-//! - UTF-8 file reading is assumed; non-UTF8 files are skipped with a warning.
+//! Filesystem source selection and the legacy native-path output format.
 
-use std::fs::{read_dir, File};
-use std::io::{ErrorKind, Write};
-use std::path::Path;
+use crate::context::{Cancellation, RelativeKey};
+use crate::generation::ExportPlan;
+use std::fs::{read_dir, symlink_metadata, File, Metadata};
+use std::io::{self, Error, ErrorKind, Write};
+use std::path::{Component, Path, PathBuf};
+
+pub(crate) fn is_git_component(component: Component<'_>) -> bool {
+    matches!(component, Component::Normal(name) if name.as_encoded_bytes().eq_ignore_ascii_case(b".git"))
+}
+
+fn is_link(metadata: &Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        // FILE_ATTRIBUTE_REPARSE_POINT includes junctions and mount points.
+        if metadata.file_attributes() & 0x400 != 0 {
+            return true;
+        }
+    }
+    metadata.file_type().is_symlink()
+}
+
+pub(crate) fn source_path(root: &Path, key: &RelativeKey) -> io::Result<PathBuf> {
+    checked_path(root, key, false)
+}
+
+fn checked_path(root: &Path, key: &RelativeKey, directory: bool) -> io::Result<PathBuf> {
+    let blocked = || {
+        Error::new(
+            ErrorKind::InvalidInput,
+            format!("unsafe or unexpected source type {:?}", key.as_path()),
+        )
+    };
+    if key.as_path().components().any(is_git_component) {
+        return Err(blocked());
+    }
+    let mut path = root.to_path_buf();
+    let mut components = key.as_path().components().peekable();
+    while let Some(component) = components.next() {
+        path.push(component);
+        let metadata = symlink_metadata(&path)?;
+        let expected_type = if directory || components.peek().is_some() {
+            metadata.is_dir()
+        } else {
+            metadata.is_file()
+        };
+        if is_link(&metadata) || !expected_type {
+            return Err(blocked());
+        }
+        // Short-name aliases must not hide protected names on Windows.
+        #[cfg(windows)]
+        {
+            let resolved = path.canonicalize()?;
+            if !resolved.starts_with(root) || resolved.components().any(is_git_component) {
+                return Err(blocked());
+            }
+        }
+    }
+    Ok(path)
+}
+
+pub(crate) fn discover_legacy(
+    root: &Path,
+    valid_exts: &[String],
+    recursive: bool,
+    ignored_folders: &[String],
+    cancel: &Cancellation,
+    mut found: impl FnMut(RelativeKey),
+) -> io::Result<()> {
+    let mut directories = vec![root.to_path_buf()];
+    while let Some(directory) = directories.pop() {
+        cancel.check()?;
+        if directory != root {
+            let relative = directory.strip_prefix(root).map_err(io::Error::other)?;
+            let Some(key) = legacy_key(relative, "directory") else {
+                continue;
+            };
+            match checked_path(root, &key, true) {
+                Ok(_) => {}
+                Err(err) if err.kind() == ErrorKind::InvalidInput => continue,
+                Err(err) => return Err(err),
+            }
+        }
+        for entry in read_dir(directory)? {
+            cancel.check()?;
+            let entry = entry?;
+            let name = entry.file_name();
+            let name_bytes = name.as_encoded_bytes();
+            if name_bytes.eq_ignore_ascii_case(b".git") {
+                continue;
+            }
+            let path = entry.path();
+            let metadata = symlink_metadata(&path)?;
+            if is_link(&metadata) {
+                continue;
+            }
+            if metadata.is_dir() {
+                if recursive
+                    && !name_bytes.starts_with(b".")
+                    && !ignored_folders
+                        .iter()
+                        .any(|ignored| name_bytes.eq_ignore_ascii_case(ignored.as_bytes()))
+                {
+                    directories.push(path);
+                }
+            } else if metadata.is_file() && is_human_readable(&path, valid_exts) {
+                let relative = path.strip_prefix(root).map_err(io::Error::other)?;
+                if let Some(key) = legacy_key(relative, "file") {
+                    found(key);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn legacy_key(relative: &Path, kind: &str) -> Option<RelativeKey> {
+    match RelativeKey::new(relative) {
+        Ok(key) => Some(key),
+        Err(err) => {
+            eprintln!("⚠️ Skipping unsupported {kind} path {relative:?}: {err}");
+            None
+        }
+    }
+}
 
 /// Summary of files included and skipped while generating tagged folder output.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -43,21 +135,10 @@ pub struct WriteFolderTagsSummary {
     pub files_skipped: usize,
     /// Number of skipped files that failed specifically because they were not valid UTF-8.
     pub skipped_non_utf8_files: usize,
+    pub skipped_non_utf8_paths: usize,
 }
 
-/// Writes the contents of selected files in a directory into a tagged output file.
-///
-/// # Purpose
-/// Collects all files matching specific extensions from a given directory, optionally recursively,
-/// and writes each file’s contents into `output_path`, wrapped in an XML-style tag that corresponds
-/// to its relative path.
-///
-/// # Parameters
-/// - `dir`: Root directory to scan (`&Path`).
-/// - `valid_exts`: List of allowed file extensions (e.g., `["rs", "md"]`) — case-sensitive and without dots.
-/// - `recursive`: If `true`, traverses subdirectories. If `false`, only scans the top-level directory.
-/// - `ignored_folders`: List of folder names (case-insensitive) to skip during recursive traversal (e.g., `["target", ".git"]`).
-/// - `output_path`: File to create or overwrite with tagged output.
+/// Writes a frozen legacy plan using the existing truncate-first writer.
 ///
 /// # Output Format
 /// Each file is wrapped in tags representing its relative path:
@@ -76,56 +157,42 @@ pub struct WriteFolderTagsSummary {
 /// # Behavior
 /// - All matching files are assumed to be UTF-8.
 /// - Files with unreadable contents (non-UTF8 or access errors) are skipped with a warning to `stderr`.
-/// - Uses Windows-style `\` in tag paths, even on other operating systems.
+/// - Uses native path separators; the historical footer wording is retained verbatim.
 ///
 /// # Errors
 /// Returns `Err(std::io::Error)` if:
-/// - The directory or any file fails to open/read.
+/// - The plan is explicit, not legacy.
 /// - The output file cannot be created or written.
-///
-/// # Panics
-/// This function does **not** panic.
-/// All filesystem I/O is handled using `?` or skipped safely.
-///
-/// # Notes
-/// - Tag paths are relative to `dir`, even during recursion.
-/// - Hidden directories (starting with `.`) are skipped automatically.
-/// - Case-insensitive folder matching is used for `ignored_folders`, but extension matching is case-sensitive.
-///
-/// # Example
-/// ```rust
-/// let dir = Path::new("src");
-/// let exts = vec!["rs".to_string(), "toml".to_string()];
-/// let ignored = vec!["target".to_string(), ".git".to_string()];
-/// let output_path = Path::new("project_context.txt");
-/// write_folder_tags(dir, &exts, true, &ignored, output_path)?;
-/// ```
-pub fn write_folder_tags(
-    dir: &Path,
-    valid_exts: &[String],
-    recursive: bool,
-    ignored_folders: &[String],
-    output_path: &Path,
-) -> std::io::Result<WriteFolderTagsSummary> {
-    let mut output = File::create(output_path)?;
+pub(crate) fn write_legacy_plan(plan: &ExportPlan) -> io::Result<WriteFolderTagsSummary> {
+    if plan.legacy_recursive().is_none() {
+        return Err(Error::new(
+            ErrorKind::Unsupported,
+            "legacy writer requires a legacy plan",
+        ));
+    }
+    let mut output = File::create(plan.output())?;
     let mut summary = WriteFolderTagsSummary::default();
 
-    if recursive {
-        write_folder_tags_recursive(
-            dir,
-            dir,
-            valid_exts,
-            &mut output,
-            ignored_folders,
-            &mut summary,
-        )?;
-    } else {
-        for entry in read_dir(dir)? {
-            let entry = entry?;
-            let path = entry.path();
-
-            if path.is_file() && is_human_readable(&path, valid_exts) {
-                write_tagged_file(dir, &path, &mut output, &mut summary)?;
+    for key in plan.entries().keys() {
+        let Some(tag) = key.as_path().to_str() else {
+            summary.files_skipped += 1;
+            summary.skipped_non_utf8_paths += 1;
+            eprintln!("⚠️ Skipping non-UTF-8 path {:?}", key.as_path());
+            continue;
+        };
+        match source_path(plan.root(), key).and_then(std::fs::read_to_string) {
+            Ok(contents) => {
+                writeln!(output, "<{tag}>")?;
+                writeln!(output, "{contents}")?;
+                writeln!(output, "</{tag}>\n")?;
+                summary.files_written += 1;
+            }
+            Err(e) => {
+                summary.files_skipped += 1;
+                if e.kind() == ErrorKind::InvalidData {
+                    summary.skipped_non_utf8_files += 1;
+                }
+                eprintln!("⚠️ Skipping {:?}: {}", key.as_path(), e);
             }
         }
     }
@@ -196,35 +263,6 @@ fn is_human_readable(path: &Path, valid_exts: &[String]) -> bool {
     false
 }
 
-fn write_tagged_file(
-    root_dir: &Path,
-    path: &Path,
-    output: &mut File,
-    summary: &mut WriteFolderTagsSummary,
-) -> std::io::Result<()> {
-    if let Ok(relative_path) = path.strip_prefix(root_dir) {
-        if let Some(rel_str) = relative_path.to_str() {
-            match std::fs::read_to_string(path) {
-                Ok(contents) => {
-                    writeln!(output, "<{}>", rel_str)?;
-                    writeln!(output, "{}", contents)?;
-                    writeln!(output, "</{}>\n", rel_str)?;
-                    summary.files_written += 1;
-                }
-                Err(e) => {
-                    summary.files_skipped += 1;
-                    if e.kind() == ErrorKind::InvalidData {
-                        summary.skipped_non_utf8_files += 1;
-                    }
-                    eprintln!("⚠️ Skipping {:?}: {}", path, e);
-                }
-            }
-        }
-    }
-
-    Ok(())
-}
-
 /// Appends a block of custom user-provided text to the end of the output file,
 /// under a `[Additional Commands]` header.
 ///
@@ -270,10 +308,9 @@ fn write_tagged_file(
 /// ```
 ///
 /// # See Also
-/// - [`write_folder_tags`]: Main output function that creates the initial tagged output file.
-/// - [`copy_to_clipboard`]: Can be used after appending to share the result.
+/// - [`write_legacy_plan`]: Creates the initial tagged output file.
 pub fn append_additional_commands(
-    file_path: &str,
+    file_path: impl AsRef<Path>,
     additional_commands: &str,
 ) -> std::io::Result<()> {
     let mut file = File::options().create(true).append(true).open(file_path)?;
@@ -284,98 +321,31 @@ pub fn append_additional_commands(
     Ok(())
 }
 
-/// Recursively traverses a directory and writes the contents of matching files to an output file,
-/// wrapping each in XML-style tags based on its relative path.
-///
-/// # Purpose
-/// Processes all files with specified extensions within a directory tree, skipping ignored or hidden folders,
-/// and outputs their contents to the caller-provided file with clear path-based XML tags.
-///
-/// # Parameters
-/// - `root_dir`: The root directory of the traversal, used to compute relative paths for output tags.
-/// - `dir`: The current directory being visited (initially the same as `root_dir`).
-/// - `valid_exts`: List of file extensions (`&[String]`) that are allowed (e.g., `["rs", "json"]`).
-/// - `output`: A mutable reference to the output file.
-/// - `ignored_folders`: A list of folder names (case-insensitive) to skip during traversal
-///   (e.g., `[".git", "target"]`).
-///
-/// # Behavior
-/// - Walks the directory tree rooted at `dir`, following folders recursively.
-/// - Skips:
-///   - Hidden directories (names starting with `.`).
-///   - Directories matching any entry in `ignored_folders`, case-insensitively.
-/// - For each file:
-///   - If it matches a valid extension (`is_human_readable`), the file is opened and read as UTF-8.
-///   - Its contents are written to `output`, surrounded by `<relative\path>` XML-style tags.
-///
-/// # Output Format
-/// For each valid file:
-/// ```xml
-/// <subdir\file.rs>
-/// // file contents...
-/// </subdir\file.rs>
-/// ```
-///
-/// # Returns
-/// - `Ok(())` if all operations succeed.
-/// - `Err(std::io::Error)` if a fatal error occurs (e.g., directory read or file open failure).
-///
-/// # Panics
-/// - This function does not panic. All I/O errors are propagated or skipped with logging.
-///
-/// # Notes
-/// - Invalid UTF-8 file paths or contents are skipped silently or with a warning to `stderr`.
-/// - Tag paths always use Windows-style `\` separators for cross-platform consistency.
-/// - Designed to integrate with `write_folder_tags`, not called directly by end users.
-///
-/// # Example
-/// ```rust
-/// let root = Path::new("src");
-/// let mut output = File::create("project_context.txt")?;
-/// let ignored = vec!["target".to_string(), ".git".to_string()];
-/// let valid_exts = vec!["rs".to_string()];
-/// let mut summary = WriteFolderTagsSummary::default();
-/// write_folder_tags_recursive(root, root, &valid_exts, &mut output, &ignored, &mut summary)?;
-/// ```
-///
-/// # See Also
-/// - [`write_folder_tags`]: Top-level API that wraps this function and handles non-recursive behavior.
-/// - [`is_human_readable`]: Checks extension validity before file content is read.
-fn write_folder_tags_recursive(
-    root_dir: &Path,
+/// Test adapter through the same planner and writer as production.
+#[cfg(test)]
+fn write_folder_tags(
     dir: &Path,
     valid_exts: &[String],
-    output: &mut File,
+    recursive: bool,
     ignored_folders: &[String],
-    summary: &mut WriteFolderTagsSummary,
-) -> std::io::Result<()> {
-    for entry in read_dir(dir)? {
-        let entry = entry?;
-        let path = entry.path();
-
-        if path.is_dir() {
-            if let Some(folder_name) = path.file_name().and_then(|n| n.to_str()) {
-                if ignored_folders
-                    .iter()
-                    .any(|ignored| ignored.eq_ignore_ascii_case(folder_name))
-                    || folder_name.starts_with('.')
-                {
-                    continue;
-                }
-            }
-            write_folder_tags_recursive(
-                root_dir,
-                &path,
-                valid_exts,
-                output,
-                ignored_folders,
-                summary,
-            )?;
-        } else if path.is_file() && is_human_readable(&path, valid_exts) {
-            write_tagged_file(root_dir, &path, output, summary)?;
-        }
-    }
-    Ok(())
+    output_path: &Path,
+) -> io::Result<WriteFolderTagsSummary> {
+    use crate::context::SelectionPolicy;
+    use crate::generation::{prepare_plan, TagGenerationRequest};
+    let request = TagGenerationRequest {
+        root_dir: dir.to_owned(),
+        selection: SelectionPolicy::LegacyExtensions {
+            extensions: valid_exts.to_vec(),
+            recursive,
+            ignored_folders: ignored_folders.to_vec(),
+        },
+        output_path: output_path.to_owned(),
+        additional_commands: String::new(),
+        preset_texts: Vec::new(),
+        copy_to_clipboard: false,
+        open_after: false,
+    };
+    write_legacy_plan(&prepare_plan(&request, &Cancellation::default(), |_| {})?)
 }
 
 #[cfg(test)]
@@ -400,7 +370,93 @@ mod tests {
     }
 
     fn tag_for(relative_path: impl AsRef<Path>) -> String {
-        relative_path.as_ref().to_string_lossy().into_owned()
+        relative_path.as_ref().to_str().unwrap().to_owned()
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn legacy_skips_unsupported_verbatim_paths_but_exports_valid_siblings() -> io::Result<()> {
+        let (temp, project) = project_fixture()?;
+        // canonicalize supplies the verbatim prefix so Win32 does not trim these names.
+        let root = project.canonicalize()?;
+        let unsupported_dir = root.join("trailing-dot.");
+        fs::create_dir(&unsupported_dir)?;
+        fs::write(unsupported_dir.join("nested.rs"), "pruned directory")?;
+        fs::write(root.join("trailing-space.rs "), "skipped file")?;
+        fs::write(root.join("ordinary.rs"), "valid sibling")?;
+        let mut extensions = valid_exts();
+        // Make the unsupported file a candidate so this tests key rejection, not filtering.
+        extensions.push("rs ".into());
+
+        let output = temp.path().join("output.txt");
+        let summary = write_folder_tags(&root, &extensions, true, &[], &output)?;
+        assert_eq!(summary.files_written, 1);
+        let text = fs::read_to_string(output)?;
+        assert!(text.contains("<ordinary.rs>\nvalid sibling\n</ordinary.rs>"));
+        assert!(!text.contains("pruned directory"));
+        assert!(!text.contains("skipped file"));
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_utf8_native_name_is_skipped_and_counted() -> io::Result<()> {
+        use std::os::unix::ffi::OsStrExt;
+        let (temp, project) = project_fixture()?;
+        let name = std::ffi::OsStr::from_bytes(b"file\xff.rs");
+        let key = RelativeKey::new(Path::new(name))?;
+        assert_eq!(key.as_path().as_os_str(), name);
+        fs::write(project.join(name), "must not render")?;
+        let output = temp.path().join("output.txt");
+        let summary = write_folder_tags(&project, &valid_exts(), false, &[], &output)?;
+        assert_eq!(
+            (
+                summary.files_written,
+                summary.files_skipped,
+                summary.skipped_non_utf8_paths
+            ),
+            (0, 1, 1)
+        );
+        assert!(!fs::read_to_string(output)?.contains("must not render"));
+        Ok(())
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn traversal_and_direct_lookup_refuse_directory_links() -> io::Result<()> {
+        let (temp, project) = project_fixture()?;
+        let outside = temp.path().join("outside");
+        fs::create_dir(&outside)?;
+        fs::write(outside.join("foreign.rs"), "not project content")?;
+        let link = project.join("alias");
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&outside, &link)?;
+            std::os::unix::fs::symlink(outside.join("foreign.rs"), project.join("alias.rs"))?;
+        }
+        #[cfg(windows)]
+        {
+            let created = std::process::Command::new("cmd.exe")
+                .args(["/D", "/C", "mklink", "/J", "alias", r"..\outside"])
+                .current_dir(&project)
+                .output()?;
+            assert!(created.status.success(), "{created:?}");
+        }
+
+        let key = RelativeKey::new(Path::new("alias/foreign.rs"))?;
+        assert_eq!(
+            source_path(&project.canonicalize()?, &key)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::InvalidInput
+        );
+        let output = temp.path().join("output.txt");
+        let summary = write_folder_tags(&project, &valid_exts(), true, &[], &output)?;
+        assert_eq!(summary.files_written, 0);
+        assert!(!fs::read_to_string(output)?.contains("not project content"));
+        #[cfg(windows)]
+        fs::remove_dir(link)?;
+        Ok(())
     }
 
     #[test]

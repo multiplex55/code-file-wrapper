@@ -262,4 +262,47 @@ mod tests {
         assert!(error.contains("Unknown file type group 'Unknown'"));
         Ok(())
     }
+
+    #[test]
+    fn reloaded_profile_uses_legacy_selection_in_shared_plan() -> std::io::Result<()> {
+        use crate::context::Cancellation;
+        use crate::generation::prepare_plan;
+        let temp = tempdir()?;
+        let root = temp.path();
+        fs::create_dir(root.join("nested"))?;
+        fs::create_dir(root.join("TARGET"))?;
+        for name in [
+            "nested/a.rs",
+            "nested/b.toml",
+            "TARGET/ignored.rs",
+            "README",
+        ] {
+            fs::write(root.join(name), "fixture")?;
+        }
+        let mut profile = profile("legacy");
+        profile.dir = root.to_owned();
+        let config = root.join("profiles.json");
+        save_profiles_to_path(&config, &[profile])?;
+        let profiles = load_profiles_from_path(&config)?;
+        let groups = [FileTypeGroup {
+            name: "Rust".into(),
+            extensions: vec!["rs".into()],
+        }];
+        let presets = [PresetCommand {
+            name: "Known".into(),
+            text: "fixture".into(),
+        }];
+        let built = profile_to_run_request(&profiles[0], &groups, &presets).unwrap();
+        let plan = prepare_plan(&built.request, &Cancellation::default(), |_| {})?;
+        assert_eq!(plan.legacy_recursive(), Some(true));
+        let paths: Vec<_> = plan.entries().keys().map(|key| key.as_path()).collect();
+        assert_eq!(
+            paths,
+            [
+                Path::new("nested").join("a.rs"),
+                Path::new("nested").join("b.toml")
+            ]
+        );
+        Ok(())
+    }
 }

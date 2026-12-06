@@ -17,6 +17,7 @@
 //! - The selected output path may be the default `tags_output.txt` or any caller-provided file path.
 
 mod cli;
+mod context;
 mod file_ops;
 mod filetypes;
 mod generation;
@@ -183,9 +184,11 @@ fn run_gui_flow() {
     let open_after = !enable_clipboard_copy;
     let request = TagGenerationRequest {
         root_dir: dir,
-        extensions: group.extensions.clone(),
-        recursive: enable_recursive_search,
-        ignored_folders,
+        selection: context::SelectionPolicy::LegacyExtensions {
+            extensions: group.extensions.clone(),
+            recursive: enable_recursive_search,
+            ignored_folders,
+        },
         output_path: PathBuf::from(output_path),
         additional_commands,
         preset_texts,
@@ -251,6 +254,9 @@ fn print_cli_summary(summary: &GenerationSummary, extensions_used: &[String]) {
     println!("Files included: {}", summary.files_written);
     println!("Files skipped: {}", summary.files_skipped);
     println!("Non-UTF8 files skipped: {}", summary.skipped_non_utf8_files);
+    if summary.skipped_non_utf8_paths > 0 {
+        println!("Non-UTF8 paths skipped: {}", summary.skipped_non_utf8_paths);
+    }
     println!("Recursive: {}", summary.recursive);
     println!("Extensions used: {}", extensions_used.join(", "));
 }

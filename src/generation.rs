@@ -12,23 +12,170 @@
 //! - Output paths are caller-selected: both current entry points default to `tags_output.txt`, but both can override it.
 //! - Callers remain responsible for presenting dialogs, printing summaries, or opening generated files.
 
-use crate::file_ops::{append_additional_commands, write_folder_tags};
+use crate::context::{Cancellation, Coverage, Detail, Progress, RelativeKey, SelectionPolicy};
+use crate::file_ops::{
+    append_additional_commands, discover_legacy, source_path, write_legacy_plan,
+};
 use crate::utils::copy_to_clipboard;
-use std::io::{Error, ErrorKind};
-use std::path::PathBuf;
+use std::collections::BTreeMap;
+use std::io::{self, Error, ErrorKind};
+use std::path::{Path, PathBuf};
 
 /// Request data needed to generate a tagged output file.
 #[derive(Debug, Clone)]
 pub struct TagGenerationRequest {
     pub root_dir: PathBuf,
-    pub extensions: Vec<String>,
-    pub recursive: bool,
-    pub ignored_folders: Vec<String>,
+    pub selection: SelectionPolicy,
     pub output_path: PathBuf,
     pub additional_commands: String,
     pub preset_texts: Vec<String>,
     pub copy_to_clipboard: bool,
     pub open_after: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Representation {
+    pub coverage: Coverage,
+    pub detail: Detail,
+}
+
+/// Frozen input membership and settings, not a snapshot of file bytes.
+#[derive(Debug)]
+pub(crate) struct ExportPlan {
+    root: PathBuf,
+    entries: BTreeMap<RelativeKey, Representation>,
+    legacy_recursive: Option<bool>,
+    output: PathBuf,
+    instructions: String,
+}
+
+impl ExportPlan {
+    pub(crate) fn root(&self) -> &Path {
+        &self.root
+    }
+
+    pub(crate) fn entries(&self) -> &BTreeMap<RelativeKey, Representation> {
+        &self.entries
+    }
+
+    pub(crate) fn output(&self) -> &Path {
+        &self.output
+    }
+
+    pub(crate) fn legacy_recursive(&self) -> Option<bool> {
+        self.legacy_recursive
+    }
+}
+
+pub(crate) fn prepare_plan(
+    request: &TagGenerationRequest,
+    cancel: &Cancellation,
+    mut progress: impl FnMut(Progress),
+) -> io::Result<ExportPlan> {
+    cancel.check()?;
+    let root = request.root_dir.canonicalize().map_err(|err| {
+        Error::new(
+            if err.kind() == ErrorKind::NotFound {
+                ErrorKind::InvalidInput
+            } else {
+                err.kind()
+            },
+            format!("cannot resolve project root {:?}: {err}", request.root_dir),
+        )
+    })?;
+    if !root.is_dir() || root.components().any(crate::file_ops::is_git_component) {
+        return Err(Error::new(
+            ErrorKind::InvalidInput,
+            "root must be a directory outside Git internals",
+        ));
+    }
+    let mut entries = BTreeMap::new();
+    let legacy_recursive = match &request.selection {
+        SelectionPolicy::LegacyExtensions {
+            extensions,
+            recursive,
+            ignored_folders,
+        } => {
+            discover_legacy(
+                &root,
+                extensions,
+                *recursive,
+                ignored_folders,
+                cancel,
+                |key| {
+                    entries.insert(
+                        key,
+                        Representation {
+                            coverage: Coverage::Full,
+                            detail: Detail::Full,
+                        },
+                    );
+                    progress(Progress::Planning {
+                        candidates: entries.len(),
+                    });
+                },
+            )?;
+            Some(*recursive)
+        }
+        SelectionPolicy::Explicit {
+            files,
+            default_detail,
+        } => {
+            if files.is_empty() {
+                return Err(Error::new(
+                    ErrorKind::InvalidInput,
+                    "explicit selection is empty",
+                ));
+            }
+            for file in files {
+                cancel.check()?;
+                if let Coverage::Excerpts { lines, .. } = &file.coverage {
+                    if lines.is_empty() || lines.iter().any(|line| line.first > line.last) {
+                        return Err(Error::new(
+                            ErrorKind::InvalidInput,
+                            "invalid original excerpt ranges",
+                        ));
+                    }
+                }
+                let representation = Representation {
+                    coverage: file.coverage.clone(),
+                    detail: file.detail.unwrap_or(*default_detail),
+                };
+                match entries.entry(file.key.clone()) {
+                    std::collections::btree_map::Entry::Vacant(entry) => {
+                        entry.insert(representation);
+                    }
+                    std::collections::btree_map::Entry::Occupied(entry)
+                        if entry.get() == &representation => {}
+                    _ => {
+                        return Err(Error::new(
+                            ErrorKind::InvalidInput,
+                            format!("conflicting selections for {:?}", file.key.as_path()),
+                        ))
+                    }
+                }
+            }
+            for (index, key) in entries.keys().enumerate() {
+                cancel.check()?;
+                source_path(&root, key)?;
+                progress(Progress::Planning {
+                    candidates: index + 1,
+                });
+            }
+            None
+        }
+    };
+    cancel.check()?;
+    Ok(ExportPlan {
+        root,
+        entries,
+        legacy_recursive,
+        output: request.output_path.clone(),
+        instructions: combine_additional_commands(
+            request.preset_texts.iter().map(String::as_str),
+            &request.additional_commands,
+        ),
+    })
 }
 
 /// Summary returned after tagged output generation completes.
@@ -38,17 +185,16 @@ pub struct GenerationSummary {
     pub files_written: usize,
     pub files_skipped: usize,
     pub skipped_non_utf8_files: usize,
+    pub skipped_non_utf8_paths: usize,
     pub recursive: bool,
 }
 
 /// Generates tagged output for a request without displaying GUI dialogs.
 pub fn generate_tag_output(request: TagGenerationRequest) -> std::io::Result<GenerationSummary> {
-    if !request.root_dir.is_dir() {
-        return Err(Error::new(
-            ErrorKind::InvalidInput,
-            "root_dir must point to an existing directory",
-        ));
-    }
+    let plan = prepare_plan(&request, &Cancellation::default(), |_| {})?;
+    let recursive = plan.legacy_recursive().ok_or_else(|| {
+        Error::new(ErrorKind::Unsupported, "explicit export (including excerpt and detail rendering) is not supported by the legacy writer")
+    })?;
 
     if request.output_path.is_dir() {
         return Err(Error::new(
@@ -57,22 +203,10 @@ pub fn generate_tag_output(request: TagGenerationRequest) -> std::io::Result<Gen
         ));
     }
 
-    let write_summary = write_folder_tags(
-        &request.root_dir,
-        &request.extensions,
-        request.recursive,
-        &request.ignored_folders,
-        &request.output_path,
-    )?;
+    let write_summary = write_legacy_plan(&plan)?;
 
-    let combined_additional = combine_additional_commands(
-        request.preset_texts.iter().map(String::as_str),
-        &request.additional_commands,
-    );
-
-    if !combined_additional.trim().is_empty() {
-        let output_path_string = request.output_path.to_string_lossy();
-        append_additional_commands(&output_path_string, &combined_additional)?;
+    if !plan.instructions.trim().is_empty() {
+        append_additional_commands(plan.output(), &plan.instructions)?;
     }
 
     if request.copy_to_clipboard {
@@ -87,7 +221,8 @@ pub fn generate_tag_output(request: TagGenerationRequest) -> std::io::Result<Gen
         files_written: write_summary.files_written,
         files_skipped: write_summary.files_skipped,
         skipped_non_utf8_files: write_summary.skipped_non_utf8_files,
-        recursive: request.recursive,
+        skipped_non_utf8_paths: write_summary.skipped_non_utf8_paths,
+        recursive,
     })
 }
 
@@ -115,21 +250,216 @@ fn combine_additional_commands<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::context::{ContentRevision, OriginalLines, Selection};
     use std::fs;
     use tempfile::tempdir;
 
     fn request(root_dir: PathBuf, output_path: PathBuf) -> TagGenerationRequest {
         TagGenerationRequest {
             root_dir,
-            extensions: vec!["rs".to_string()],
-            recursive: false,
-            ignored_folders: Vec::new(),
+            selection: legacy(false, Vec::new()),
             output_path,
             additional_commands: String::new(),
             preset_texts: Vec::new(),
             copy_to_clipboard: false,
             open_after: false,
         }
+    }
+
+    fn legacy(recursive: bool, ignored_folders: Vec<String>) -> SelectionPolicy {
+        SelectionPolicy::LegacyExtensions {
+            extensions: vec!["rs".to_string()],
+            recursive,
+            ignored_folders,
+        }
+    }
+
+    fn selected(name: &str) -> Selection {
+        Selection {
+            key: RelativeKey::new(Path::new(name)).unwrap(),
+            coverage: Coverage::Full,
+            detail: None,
+        }
+    }
+
+    #[test]
+    fn explicit_plan_is_exact_sorted_frozen_and_cannot_truncate() -> io::Result<()> {
+        let temp = tempdir()?;
+        let root = temp.path();
+        fs::create_dir(root.join(".hidden"))?;
+        for file in ["README", "sibling.rs", ".hidden/日本語"] {
+            fs::write(root.join(file), "synthetic")?;
+        }
+        let output = root.join("existing.txt");
+        fs::write(&output, "keep me")?;
+        let mut request = request(root.to_owned(), output.clone());
+        let mut readme = selected("README");
+        readme.detail = Some(Detail::Full);
+        request.selection = SelectionPolicy::Explicit {
+            files: vec![readme.clone(), selected(".hidden/日本語"), readme],
+            default_detail: Detail::Reduced,
+        };
+        let plan = prepare_plan(&request, &Cancellation::default(), |_| {})?;
+        fs::write(root.join("added.rs"), "not selected")?;
+        let keys: Vec<_> = plan.entries().keys().map(RelativeKey::as_path).collect();
+        assert_eq!(keys, [Path::new(".hidden/日本語"), Path::new("README")]);
+        assert_eq!(plan.entries()[&selected("README").key].detail, Detail::Full);
+        assert_eq!(
+            plan.entries()[&selected(".hidden/日本語").key].detail,
+            Detail::Reduced
+        );
+        assert_eq!(
+            write_legacy_plan(&plan).unwrap_err().kind(),
+            ErrorKind::Unsupported
+        );
+        assert_eq!(
+            generate_tag_output(request).unwrap_err().kind(),
+            ErrorKind::Unsupported
+        );
+        assert_eq!(fs::read(output)?, b"keep me");
+        Ok(())
+    }
+
+    #[test]
+    fn explicit_empty_and_conflicting_coverage_or_revisions_are_invalid() -> io::Result<()> {
+        let temp = tempdir()?;
+        let root = temp.path();
+        fs::write(root.join("README"), "line")?;
+        let full = selected("README");
+        let excerpt = |fingerprint| Selection {
+            coverage: Coverage::Excerpts {
+                revision: ContentRevision([fingerprint; 32]),
+                lines: vec![OriginalLines {
+                    first: 1usize.try_into().unwrap(),
+                    last: 1usize.try_into().unwrap(),
+                }],
+            },
+            ..full.clone()
+        };
+        let mut request = request(root.to_owned(), root.join("result.txt"));
+        for files in [
+            vec![],
+            vec![full.clone(), excerpt(1)],
+            vec![excerpt(1), excerpt(2)],
+        ] {
+            request.selection = SelectionPolicy::Explicit {
+                files,
+                default_detail: Detail::Full,
+            };
+            assert_eq!(
+                prepare_plan(&request, &Cancellation::default(), |_| {})
+                    .unwrap_err()
+                    .kind(),
+                ErrorKind::InvalidInput
+            );
+        }
+        request.selection = SelectionPolicy::Explicit {
+            files: vec![excerpt(1), excerpt(1)],
+            default_detail: Detail::Full,
+        };
+        let plan = prepare_plan(&request, &Cancellation::default(), |_| {})?;
+        assert_eq!(plan.entries()[&full.key].coverage, excerpt(1).coverage);
+        assert_eq!(
+            generate_tag_output(request).unwrap_err().kind(),
+            ErrorKind::Unsupported
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn planning_stops_on_cancel_and_blocks_git_internals() -> io::Result<()> {
+        let temp = tempdir()?;
+        let git = temp.path().join(".git");
+        fs::create_dir(&git)?;
+        fs::write(git.join("secret.rs"), "fixture")?;
+        let mut request = request(temp.path().to_owned(), temp.path().join("result.txt"));
+        request.selection = SelectionPolicy::Explicit {
+            files: vec![selected(".git/secret.rs")],
+            default_detail: Detail::Full,
+        };
+        let cancel = Cancellation::default();
+        assert_eq!(
+            prepare_plan(&request, &cancel, |_| {}).unwrap_err().kind(),
+            ErrorKind::InvalidInput
+        );
+        request.root_dir = git;
+        assert_eq!(
+            prepare_plan(&request, &cancel, |_| {}).unwrap_err().kind(),
+            ErrorKind::InvalidInput
+        );
+        cancel.clone().cancel();
+        assert_eq!(
+            prepare_plan(&request, &cancel, |_| {}).unwrap_err().kind(),
+            ErrorKind::Interrupted
+        );
+        Ok(())
+    }
+
+    const FOOTER: &str = concat!(
+        "* The above is the current state of my project.\n",
+        "* Each node above is an XML-wrapped code snippet using relative Windows-style file path tags.\n",
+        "* Provide context above and below code changes to be explicit on where any change should occur.\n",
+        "* Under text under [Additional Commands] should be read very carefully and followed absolutely\n",
+    );
+
+    #[test]
+    fn legacy_no_match_and_all_invalid_utf8_keep_footer_only() -> io::Result<()> {
+        let temp = tempdir()?;
+        let root = temp.path();
+        let output = root.join("result.txt");
+        fs::write(root.join("upper.RS"), "excluded")?;
+        let summary = generate_tag_output(request(root.to_owned(), output.clone()))?;
+        assert_eq!((summary.files_written, summary.files_skipped), (0, 0));
+        assert_eq!(fs::read(&output)?, FOOTER.as_bytes());
+
+        fs::write(root.join("bad.rs"), [0xff])?;
+        let summary = generate_tag_output(request(root.to_owned(), output.clone()))?;
+        assert_eq!(
+            (
+                summary.files_written,
+                summary.files_skipped,
+                summary.skipped_non_utf8_files
+            ),
+            (0, 1, 1)
+        );
+        assert_eq!(fs::read(output)?, FOOTER.as_bytes());
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_preserves_native_tags_body_bytes_and_instruction_order() -> io::Result<()> {
+        let temp = tempdir()?;
+        let root = temp.path();
+        for dir in ["src", ".hidden", "src/TaRgEt"] {
+            fs::create_dir(root.join(dir))?;
+        }
+        for name in [
+            ".hidden/private.rs",
+            "src/TaRgEt/ignored.rs",
+            "src/upper.RS",
+        ] {
+            fs::write(root.join(name), "not included")?;
+        }
+        fs::write(root.join("src/日本語.rs"), "body\r\n")?;
+        fs::write(root.join("src/a.rs"), "second")?;
+        let commands = root.join("commands.txt");
+        fs::write(&commands, "from file")?;
+        let output = root.join("result.txt");
+        let mut request = request(root.to_owned(), output.clone());
+        request.selection = legacy(true, vec!["target".into()]);
+        request.preset_texts = vec![" preset ".into()];
+        request.additional_commands =
+            crate::cli::resolve_additional_commands(Some(&commands), Some("inline")).unwrap();
+        assert_eq!(generate_tag_output(request)?.files_written, 2);
+        let a = Path::new("src").join("a.rs");
+        let unicode = Path::new("src").join("日本語.rs");
+        let expected = format!(
+            "<{a}>\nsecond\n</{a}>\n\n<{u}>\nbody\r\n\n</{u}>\n\n{FOOTER}\n[Additional Commands]\n\npreset\n\nfrom file\ninline\n\n\n",
+            a = a.to_str().unwrap(),
+            u = unicode.to_str().unwrap(),
+        );
+        assert_eq!(fs::read(output)?, expected.as_bytes());
+        Ok(())
     }
 
     #[test]
@@ -141,7 +471,7 @@ mod tests {
         fs::write(project.join("src").join("main.rs"), "fn main() {}")?;
         let output_path = temp.path().join("project_context.txt");
         let mut request = request(project.clone(), output_path.clone());
-        request.recursive = true;
+        request.selection = legacy(true, Vec::new());
 
         let summary = generate_tag_output(request)?;
 
@@ -172,8 +502,7 @@ mod tests {
         )?;
         let output_path = temp.path().join("context.txt");
         let mut request = request(project, output_path.clone());
-        request.recursive = true;
-        request.ignored_folders = vec!["target".to_string()];
+        request.selection = legacy(true, vec!["target".to_string()]);
 
         let summary = generate_tag_output(request)?;
 
@@ -240,6 +569,16 @@ mod tests {
         let error = generate_tag_output(request(root, output_path)).expect_err("expected error");
 
         assert_eq!(error.kind(), ErrorKind::InvalidInput);
+        let file = temp.path().join("file");
+        let output = temp.path().join("output.txt");
+        fs::write(&file, "not a directory")?;
+        assert_eq!(
+            generate_tag_output(request(file, output.clone()))
+                .unwrap_err()
+                .kind(),
+            ErrorKind::InvalidInput
+        );
+        assert!(!output.exists());
 
         Ok(())
     }
