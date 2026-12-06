@@ -42,6 +42,10 @@ pub enum Command {
     Gui,
     /// Generate output from command-line arguments.
     Run(RunArgs),
+    /// Validate an advanced context recipe (export is not yet available).
+    Context(Box<crate::context_cli::ContextArgs>),
+    /// List built-in rich instruction template IDs and names.
+    ListTemplates,
     /// Generate output from a saved profile.
     RunProfile { name: String },
     /// Print saved run profiles.

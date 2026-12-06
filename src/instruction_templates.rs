@@ -313,7 +313,7 @@ impl RichTemplateStore {
     }
 }
 
-fn builtins() -> Vec<RichTemplate> {
+pub(crate) fn builtins() -> Vec<RichTemplate> {
     [
         (
             "builtin-feature-implementation",

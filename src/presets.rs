@@ -34,7 +34,7 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 
-const PRESET_FILE: &str = "presets.json";
+pub(crate) const PRESET_FILE: &str = "presets.json";
 
 /// Represents a user-defined command preset used within the application.
 ///
@@ -128,7 +128,16 @@ pub(crate) fn load_presets(write_defaults: bool) -> Vec<PresetCommand> {
     if Path::new(PRESET_FILE).exists() {
         load_presets_from_path(Path::new(PRESET_FILE))
     } else {
-        let default_presets = vec![
+        let default_presets = default_presets();
+        if write_defaults {
+            let _ = save_presets(&default_presets);
+        }
+        default_presets
+    }
+}
+
+fn default_presets() -> Vec<PresetCommand> {
+    vec![
             PresetCommand {
                 name: "Create Function Documentation".to_string(),
                 text: r#"for each function, create very detailed documentation for that function, only respond with a single function and even still only respond with the documentation  and not the contents of the function itself. After providing the documentation, prompt for the next function.
@@ -151,14 +160,30 @@ any sort of flowcharts, sequence diagrams, or other things that would look reall
             PresetCommand { name: "Button 3".to_string(), text: "tbd".to_string() },
             PresetCommand { name: "Button 4".to_string(), text: "tbd".to_string() },
             PresetCommand { name: "Button 5".to_string(), text: "tbd".to_string() },
-        ];
+    ]
+}
 
-        // Save them immediately
-        if write_defaults {
-            let _ = save_presets(&default_presets);
-        }
-        default_presets
+pub(crate) fn checked_presets(text: Option<&str>) -> Result<Vec<PresetCommand>, String> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Entry {
+        name: String,
+        text: String,
     }
+    let Some(text) = text else {
+        return Ok(default_presets());
+    };
+    let entries: Vec<Entry> = serde_json::from_str(text).map_err(|e| e.to_string())?;
+    let mut names = std::collections::HashSet::new();
+    entries
+        .into_iter()
+        .map(|Entry { name, text }| {
+            if name.trim().is_empty() || !names.insert(name.to_ascii_lowercase()) {
+                return Err("empty or ambiguous preset name".into());
+            }
+            Ok(PresetCommand { name, text })
+        })
+        .collect()
 }
 
 fn load_presets_from_path(path: &Path) -> Vec<PresetCommand> {

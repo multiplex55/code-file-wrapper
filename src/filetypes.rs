@@ -5,7 +5,7 @@ use std::{
     path::Path,
 };
 
-const FILETYPES_FILE: &str = "filetypes.json";
+pub(crate) const FILETYPES_FILE: &str = "filetypes.json";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FileTypeGroup {
@@ -147,6 +147,38 @@ fn read_filetypes(path: &Path) -> io::Result<Option<Vec<FileTypeGroup>>> {
         Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error),
     }
+}
+
+pub(crate) fn checked_groups(text: Option<&str>) -> Result<Vec<FileTypeGroup>, String> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Entry {
+        name: String,
+        extensions: Vec<String>,
+    }
+    let Some(text) = text else {
+        return Ok(default_filetypes());
+    };
+    let entries: Vec<Entry> = serde_json::from_str(text).map_err(|e| e.to_string())?;
+    let mut names = std::collections::HashSet::new();
+    entries
+        .into_iter()
+        .map(|Entry { name, extensions }| {
+            if name.trim().is_empty() || !names.insert(name.to_ascii_lowercase()) {
+                return Err("empty or ambiguous file-type group name".into());
+            }
+            if extensions.is_empty()
+                || extensions.iter().any(|ext| {
+                    ext.trim_start_matches('.').is_empty()
+                        || ext.contains(['/', '\\', ':', '\0'])
+                        || ext.chars().any(char::is_whitespace)
+                })
+            {
+                return Err("empty or invalid extensions in file-type group".into());
+            }
+            Ok(FileTypeGroup { name, extensions })
+        })
+        .collect()
 }
 
 fn default_filetypes() -> Vec<FileTypeGroup> {

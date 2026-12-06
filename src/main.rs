@@ -7,6 +7,7 @@ mod catalog_job;
 mod catalog_policy;
 mod cli;
 mod context;
+mod context_cli;
 mod detail_transform;
 mod detection;
 mod duplicates;
@@ -51,6 +52,8 @@ fn main() {
     match cli.command {
         None | Some(Command::Gui) => run_gui_flow(),
         Some(Command::ListFileTypes) => list_file_types(),
+        Some(Command::ListTemplates) => context_cli::list_templates(),
+        Some(Command::Context(args)) => std::process::exit(context_cli::run(*args)),
         Some(Command::ListProfiles) => list_profiles(),
         Some(Command::DeleteProfile { name }) => {
             if let Err(error) = delete_profile(&name) {
