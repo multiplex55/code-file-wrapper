@@ -6,6 +6,7 @@ mod catalog_job;
 mod catalog_policy;
 mod cli;
 mod context;
+mod detail_transform;
 mod detection;
 mod file_ops;
 mod filetypes;
@@ -264,6 +265,7 @@ mod tests {
             counts: Default::default(),
             recursive: false,
             clipboard: crate::context::SecondaryStatus::Failed("synthetic error".into()),
+            detail: Default::default(),
         };
         assert_eq!(
             super::clipboard_warning(&result).as_deref(),

@@ -59,6 +59,37 @@ classify! {
 }
 
 pub(crate) fn declarations(text: &str) -> Result<Declarations, &'static str> {
+    let (ast, offset) = parse(text)?;
+    let mut collected = Collect::default();
+    collected.visit_file(&ast);
+    Ok(collected
+        .0
+        .into_iter()
+        .map(|(start, kind)| (start + offset, kind))
+        .collect())
+}
+
+/// Only plain literal documentation is recognized as inert here. Other
+/// attributes may be tool/compiler attributes, proc macros, or invoke macros
+/// indirectly (`cfg_attr`, `derive`); no resolution is attempted.
+pub(crate) fn may_have_attribute_macro_input(ast: &syn::File) -> bool {
+    struct Check(bool);
+    impl<'ast> Visit<'ast> for Check {
+        fn visit_attribute(&mut self, attr: &'ast syn::Attribute) {
+            let literal_doc = matches!(&attr.meta, syn::Meta::NameValue(meta)
+                if meta.path.is_ident("doc")
+                    && matches!(&meta.value, syn::Expr::Lit(expr)
+                        if matches!(&expr.lit, syn::Lit::Str(_))));
+            self.0 |= !literal_doc;
+        }
+    }
+    let mut check = Check(false);
+    check.visit_file(ast);
+    check.0
+}
+
+/// Span byte ranges from this AST are relative to the input minus `offset`.
+pub(crate) fn parse(text: &str) -> Result<(syn::File, usize), &'static str> {
     if text.len() > LIMIT {
         return Err("Rust syntax byte limit exceeded; text fallback");
     }
@@ -95,12 +126,7 @@ pub(crate) fn declarations(text: &str) -> Result<Declarations, &'static str> {
             }
         }
     }
-    let ast: syn::File = syn::parse2(tokens).map_err(|_| "Rust parse failed; text fallback")?;
-    let mut collected = Collect::default();
-    collected.visit_file(&ast);
-    Ok(collected
-        .0
-        .into_iter()
-        .map(|(start, kind)| (start + offset, kind))
-        .collect())
+    syn::parse2(tokens)
+        .map(|ast| (ast, offset))
+        .map_err(|_| "Rust parse failed; text fallback")
 }

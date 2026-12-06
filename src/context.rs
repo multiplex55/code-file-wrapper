@@ -102,8 +102,38 @@ pub enum Coverage {
 pub enum Detail {
     #[default]
     Full,
-    Reduced,
-    Minimal,
+    Compact,
+    Outline,
+    PublicInterface,
+    PathOnly,
+}
+
+impl Detail {
+    pub const ALL: [Self; 5] = [
+        Self::Full,
+        Self::Compact,
+        Self::Outline,
+        Self::PublicInterface,
+        Self::PathOnly,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Full => "Full source",
+            Self::Compact => "Compact source",
+            Self::Outline => "Code outline",
+            Self::PublicInterface => "Public interface",
+            Self::PathOnly => "Path only",
+        }
+    }
+
+    pub fn accepts_excerpts(self) -> bool {
+        !matches!(self, Self::Outline | Self::PublicInterface)
+    }
+
+    pub fn requires_rust(self) -> bool {
+        matches!(self, Self::Compact | Self::Outline | Self::PublicInterface)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -119,6 +149,7 @@ pub enum SelectionPolicy {
     Explicit {
         files: Vec<Selection>,
         default_detail: Detail,
+        annotate_original_lines: bool,
     },
     LegacyExtensions {
         extensions: Vec<String>,

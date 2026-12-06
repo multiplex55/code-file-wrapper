@@ -4,7 +4,7 @@ use crate::{
     app_job::{ExportStage, Job},
     catalog::{Entry, EntryKind, EntryState, ResolvedRoot},
     catalog_policy::Reason,
-    context::{Cancellation, Progress, RelativeKey, SecondaryStatus},
+    context::{Cancellation, Detail, Progress, RelativeKey, SecondaryStatus},
     detection::DetectionReport,
     filetypes::{load_filetypes_for_gui, save_filetypes, FileTypeGroup},
     preferences::{same_path, Preferences},
@@ -459,6 +459,52 @@ impl ContextApp {
 
     fn settings(&mut self, ui: &mut egui::Ui) {
         ui.heading("Context settings");
+        let mut detail = self.model.global_detail();
+        egui::ComboBox::from_label("Default detail")
+            .selected_text(detail.label())
+            .show_ui(ui, |ui| {
+                for mode in Detail::ALL {
+                    ui.selectable_value(&mut detail, mode, mode.label());
+                }
+            });
+        if detail != self.model.global_detail() {
+            if let Err(error) = self.model.set_global_detail(detail) {
+                self.set_context_feedback(error);
+            }
+        }
+        if ui
+            .checkbox(
+                &mut self.model.annotate_original_lines,
+                "Annotate original source lines",
+            )
+            .changed()
+        {
+            self.model.changed();
+        }
+        ui.collapsing("Detail capabilities", |ui| {
+            ui.label("All supported text: Full source and Path only. Rust (.rs): Compact, Outline and Public interface, with Full fallback if unsupported. Compact removes only blank lines between Rust items.");
+            ui.label(crate::detail_transform::PUBLIC_NOTE);
+            ui.label("Use Set detail in a file or folder’s tree menu to override the inherited mode. Excerpts require Full, Compact or Path only.");
+        });
+        if let Some(saved) = &self.model.saved {
+            let report = &saved.summary.detail;
+            ui.collapsing("Last saved detail report", |ui| {
+                ui.label(format!("Selected source: {} bytes / {} lines → {} bytes / {} lines; {} package overhead bytes",
+                    report.before.bytes, report.before.lines, report.after.bytes, report.after.lines, report.overhead_bytes));
+                let row_height = ui.text_style_height(&egui::TextStyle::Body);
+                egui::ScrollArea::vertical().max_height(240.0).show_rows(ui, row_height, report.files.len(), |ui, visible| {
+                    for (key, file) in report.files.iter().skip(visible.start).take(visible.len()) {
+                        let line = format!("{}: {} → {} · {} → {} bytes · {} → {} lines",
+                            key.as_path().display(), file.requested.label(), file.actual.label(),
+                            file.before.bytes, file.after.bytes, file.before.lines, file.after.lines);
+                        ui.add(egui::Label::new(&line).truncate()).on_hover_text(format!(
+                            "{line}\n{} package overhead bytes\n{}",
+                            file.overhead_bytes, file.fallback.unwrap_or("Requested mode rendered")
+                        ));
+                    }
+                });
+            });
+        }
         ui.label("Default selection");
         let before = self.group;
         egui::ComboBox::from_id_salt("group")
@@ -881,7 +927,7 @@ impl ContextApp {
                         let can_select_empty_folder = selectable_folder
                             && counts.eligible_files == 0
                             && (!complete || folder_rule.is_some());
-                        let row_text = tree_row_text(
+                        let mut row_text = tree_row_text(
                             row,
                             entry,
                             counts,
@@ -890,7 +936,7 @@ impl ContextApp {
                             folder_rule,
                             complete,
                         );
-                        let tooltip = tree_row_tooltip(
+                        let mut tooltip = tree_row_tooltip(
                             row,
                             entry,
                             counts,
@@ -899,6 +945,17 @@ impl ContextApp {
                             folder_rule,
                             complete,
                         );
+                        let detail_override = model.detail_override(&row.key, row.directory);
+                        if selected && !row.directory {
+                            let description = model.detail_description(&row.key);
+                            row_text.push_str(&format!(" · {}", model.effective_detail(&row.key).label()));
+                            tooltip.push_str(&format!("\nCoverage: {}\nDetail: {description}",
+                                if model.excerpt(&row.key).is_some() { "Excerpts" } else { "Whole file" }));
+                        }
+                        if let Some(detail) = detail_override {
+                            tooltip.push_str(&format!("\nDetail override: {}", detail.label()));
+                            if row.directory { row_text.push_str(&format!(" · {}", detail.label())); }
+                        }
                         let row_click_id = tree_row_click_id(project_epoch, &row.key);
                         let width = ui.available_width();
                         ui.push_id(tree_row_scope_id(project_epoch, &row.key), |row_scope| {
@@ -1184,22 +1241,18 @@ impl ContextApp {
                                             });
                                             menu.close_menu();
                                         }
-                                        menu.menu_button("Set detail", |menu| {
-                                            menu.label(
-                                                "Full source / Full detail remains the default.",
-                                            );
-                                            menu.label(
-                                                "Per-file detail controls are not available until M5.",
-                                            );
-                                            menu.add_enabled(
-                                                false,
-                                                egui::Button::new("Full source"),
-                                            );
-                                            menu.add_enabled(
-                                                false,
-                                                egui::Button::new("Path only"),
-                                            );
-                                        });
+                                        if selectable {
+                                            menu.menu_button("Set detail", |menu| {
+                                                let inherit = format!("Inherit ({})", model.inherited_detail(&row.key).label());
+                                                for mode in std::iter::once(None).chain(Detail::ALL.map(Some)) {
+                                                    let label = mode.map_or(inherit.as_str(), |mode| mode.label());
+                                                    if menu.selectable_label(detail_override == mode, label).clicked() {
+                                                        actions.push(TreeAction::Detail { key: row.key.clone(), directory: row.directory, mode });
+                                                        menu.close_menu();
+                                                    }
+                                                }
+                                            });
+                                        }
                                         if row.directory {
                                             if menu
                                                 .add_enabled(
@@ -1283,6 +1336,14 @@ impl ContextApp {
                 }
                 TreeAction::ToggleExpansion(key) => self.tree.toggle_expanded(&key),
                 TreeAction::FileSelection { key, include } => self.model.choose(key, include),
+                TreeAction::Detail {
+                    key,
+                    directory,
+                    mode,
+                } => match self.model.set_detail_override(key, directory, mode) {
+                    Ok(()) => self.set_context_feedback("Export detail updated."),
+                    Err(error) => self.set_context_feedback(error),
+                },
                 TreeAction::FolderSelection { key, include } => {
                     self.model.choose_folder(key, include)
                 }
@@ -1337,9 +1398,10 @@ impl ContextApp {
                         "Selection: {}",
                         selection_source_label(self.model.selection_source(&key))
                     ));
-                    ui.label(
-                        "Full source · Full detail (per-file detail modes are not available until M5)",
-                    );
+                    ui.label(format!(
+                        "Export detail: {}",
+                        self.model.detail_description(&key)
+                    ));
                 } else {
                     ui.label(format!(
                         "{} — {}",
@@ -1877,6 +1939,11 @@ impl ContextApp {
 }
 
 enum TreeAction {
+    Detail {
+        key: RelativeKey,
+        directory: bool,
+        mode: Option<Detail>,
+    },
     Focus(RelativeKey),
     ToggleExpansion(RelativeKey),
     FileSelection {
@@ -2330,11 +2397,7 @@ fn tree_row_text(
                 entry
                     .bytes
                     .map_or_else(|| "size unknown".into(), format_bytes),
-                if selected {
-                    "Full source · Full detail"
-                } else {
-                    "Not included"
-                },
+                if selected { "Included" } else { "Not included" },
                 selection_source_label(source)
             );
         }
@@ -2404,14 +2467,9 @@ fn tree_row_tooltip(
                 "Known size: {}",
                 entry.bytes.map_or_else(|| "unknown".into(), format_bytes)
             ));
-            lines.push(format!(
-                "Coverage/detail: {}",
-                if selected {
-                    "Full source / Full detail"
-                } else {
-                    "Not included; Full source / Full detail is the default"
-                }
-            ));
+            if !selected {
+                lines.push("Not included".into());
+            }
             lines.push(format!("Selection: {}", selection_source_label(source)));
             if !entry.detection.recommendations.is_empty() {
                 lines.push(format!(

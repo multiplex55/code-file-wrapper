@@ -1669,7 +1669,7 @@ fn render_file_row(
                         row.match_count,
                         if row.admitted {
                             format!(
-                                "{} · {} · Full detail",
+                                "{} · {} · {}",
                                 result_selection_label(controller, &row.key, revision),
                                 match controller.excerpt(&row.key) {
                                     Some(crate::context::Coverage::Excerpts { revision, lines }) => {
@@ -1680,7 +1680,8 @@ fn render_file_row(
                                         }
                                     }
                                     _ => "Full-file coverage".into(),
-                                }
+                                },
+                                controller.detail_description(&row.key)
                             )
                         } else {
                             let exclusion = entry.map_or_else(
@@ -1960,7 +1961,10 @@ mod tests {
 
     #[test]
     fn two_queries_merge_excerpts_and_stale_export_preserves_previous_until_rebuilt() {
-        use crate::{context::Coverage, file_ops::FOOTER};
+        use crate::{
+            context::{Coverage, Detail},
+            file_ops::FOOTER,
+        };
         let mut f = Fixture::new(0, false);
         let source = f._temp.path().join("synthetic project/src/module.rs");
         let refresh = |f: &mut Fixture| {
@@ -1997,10 +2001,19 @@ mod tests {
         fs::write(&source, original).unwrap();
         refresh(&mut f);
         f.run_query("alpha", Mode::Content);
+        let key = RelativeKey::new(std::path::Path::new("src/module.rs")).unwrap();
+        f.controller.set_global_detail(Detail::Outline).unwrap();
+        let draft = f.controller.draft;
+        assert!(apply(&mut f, false)
+            .unwrap_err()
+            .contains("require whole files"));
+        assert!(f.controller.excerpt(&key).is_none());
+        assert!(!f.controller.selected(&key));
+        assert_eq!(f.controller.draft, draft);
+        f.controller.set_global_detail(Detail::Full).unwrap();
         assert_eq!(apply(&mut f, false), Ok(1));
         f.run_query("beta", Mode::Content);
         assert_eq!(apply(&mut f, false), Ok(1));
-        let key = RelativeKey::new(std::path::Path::new("src/module.rs")).unwrap();
         let tag = key.as_path().to_str().unwrap();
         let expected = format!(
             concat!(

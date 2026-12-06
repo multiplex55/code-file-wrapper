@@ -88,6 +88,10 @@ pub(crate) struct Controller {
     file_choices: BTreeMap<RelativeKey, bool>,
     search_choices: BTreeMap<RelativeKey, crate::search::Revision>,
     excerpts: BTreeMap<RelativeKey, Coverage>,
+    global_detail: Detail,
+    file_detail: BTreeMap<RelativeKey, Detail>,
+    directory_detail: BTreeMap<RelativeKey, Detail>,
+    pub annotate_original_lines: bool,
     folder_rules: BTreeMap<RelativeKey, bool>,
     selected: BTreeSet<RelativeKey>,
     inherit: bool,
@@ -133,6 +137,10 @@ impl Controller {
             file_choices: BTreeMap::new(),
             search_choices: BTreeMap::new(),
             excerpts: BTreeMap::new(),
+            global_detail: Detail::Full,
+            file_detail: BTreeMap::new(),
+            directory_detail: BTreeMap::new(),
+            annotate_original_lines: false,
             folder_rules: BTreeMap::new(),
             selected: BTreeSet::new(),
             inherit: true,
@@ -361,6 +369,8 @@ impl Controller {
                 }
                 self.catalog_epoch = self.catalog_epoch.saturating_add(1);
                 if different {
+                    self.file_detail.clear();
+                    self.directory_detail.clear();
                     self.project_epoch = self.project_epoch.saturating_add(1);
                 }
                 self.rows.clear();
@@ -772,6 +782,9 @@ impl Controller {
                     .flatten();
                 // Existing whole-file inclusion subsumes an additive excerpt.
                 if action == Action::Replace || !self.selected(key) || existing.is_some() {
+                    if !self.effective_detail(key).accepts_excerpts() {
+                        return Err("Outline and Public interface require whole files. Choose a compatible detail mode or add whole current files.");
+                    }
                     let Coverage::Excerpts {
                         revision,
                         mut lines,
@@ -824,6 +837,107 @@ impl Controller {
 
     pub fn excerpt(&self, key: &RelativeKey) -> Option<&Coverage> {
         self.excerpts.get(key)
+    }
+
+    pub fn global_detail(&self) -> Detail {
+        self.global_detail
+    }
+
+    pub fn detail_override(&self, key: &RelativeKey, directory: bool) -> Option<Detail> {
+        if directory {
+            &self.directory_detail
+        } else {
+            &self.file_detail
+        }
+        .get(key)
+        .copied()
+    }
+
+    pub fn effective_detail(&self, key: &RelativeKey) -> Detail {
+        self.detail_override(key, false)
+            .unwrap_or_else(|| self.inherited_detail(key))
+    }
+
+    pub fn inherited_detail(&self, key: &RelativeKey) -> Detail {
+        key.as_path()
+            .ancestors()
+            .skip(1)
+            .find_map(|parent| {
+                RelativeKey::new(parent)
+                    .ok()
+                    .and_then(|parent| self.directory_detail.get(&parent).copied())
+            })
+            .unwrap_or(self.global_detail)
+    }
+
+    pub fn detail_description(&self, key: &RelativeKey) -> String {
+        let detail = self.effective_detail(key);
+        if detail.requires_rust() && !crate::detail_transform::supports_rust(key.as_path()) {
+            format!(
+                "{} → Full source (no syntax adapter for this file)",
+                detail.label()
+            )
+        } else if detail.requires_rust() {
+            format!(
+                "{} requested; unsafe or unsupported Rust falls back to Full source",
+                detail.label()
+            )
+        } else {
+            detail.label().into()
+        }
+    }
+
+    fn validate_detail(&self) -> Result<(), &'static str> {
+        if self
+            .excerpts
+            .keys()
+            .any(|key| !self.effective_detail(key).accepts_excerpts())
+        {
+            return Err("Detail unchanged: Outline and Public interface require whole files. Explicitly convert the affected excerpts to whole current files, or keep a compatible file override.");
+        }
+        Ok(())
+    }
+
+    pub fn set_global_detail(&mut self, detail: Detail) -> Result<(), &'static str> {
+        let old = std::mem::replace(&mut self.global_detail, detail);
+        if let Err(error) = self.validate_detail() {
+            self.global_detail = old;
+            return Err(error);
+        }
+        self.changed();
+        Ok(())
+    }
+
+    pub fn set_detail_override(
+        &mut self,
+        key: RelativeKey,
+        directory: bool,
+        detail: Option<Detail>,
+    ) -> Result<(), &'static str> {
+        let old = self.replace_detail_override(&key, directory, detail);
+        if let Err(error) = self.validate_detail() {
+            self.replace_detail_override(&key, directory, old);
+            return Err(error);
+        }
+        self.changed();
+        Ok(())
+    }
+
+    fn replace_detail_override(
+        &mut self,
+        key: &RelativeKey,
+        directory: bool,
+        detail: Option<Detail>,
+    ) -> Option<Detail> {
+        let map = if directory {
+            &mut self.directory_detail
+        } else {
+            &mut self.file_detail
+        };
+        match detail {
+            Some(detail) => map.insert(key.clone(), detail),
+            None => map.remove(key),
+        }
     }
 
     pub fn unavailable_excerpt(&self) -> Option<&RelativeKey> {
@@ -959,14 +1073,15 @@ impl Controller {
         let request = TagGenerationRequest {
             root_dir: root.path.clone(),
             selection: SelectionPolicy::Explicit {
-                default_detail: Detail::Full,
+                default_detail: self.global_detail,
+                annotate_original_lines: self.annotate_original_lines,
                 files: self
                     .selected
                     .iter()
                     .map(|key| Selection {
                         key: key.clone(),
                         coverage: self.excerpts.get(key).cloned().unwrap_or(Coverage::Full),
-                        detail: None,
+                        detail: Some(self.effective_detail(key)),
                     })
                     .collect(),
             },
@@ -1038,6 +1153,41 @@ mod tests {
         app: Controller,
         root: PathBuf,
         output: PathBuf,
+    }
+
+    #[test]
+    fn detail_precedence_and_incompatible_changes_preserve_excerpt_and_draft() {
+        let mut fixture = Fixture::new();
+        let app = &mut fixture.app;
+        let key = |s| RelativeKey::new(Path::new(s)).unwrap();
+        let file = key("src/inner/a.rs");
+        let outer = key("src");
+        let inner = key("src/inner");
+        assert_eq!(app.effective_detail(&file), Detail::Full);
+        app.set_global_detail(Detail::Outline).unwrap();
+        app.set_detail_override(outer, true, Some(Detail::PublicInterface))
+            .unwrap();
+        app.set_detail_override(inner.clone(), true, Some(Detail::Compact))
+            .unwrap();
+        assert_eq!(app.effective_detail(&file), Detail::Compact);
+        let excerpt = Coverage::Excerpts {
+            revision: crate::context::ContentRevision([1; 32]),
+            lines: vec![crate::source_span::range(2, 2)],
+        };
+        app.excerpts.insert(file.clone(), excerpt.clone());
+        let draft = app.draft;
+        assert!(app.set_detail_override(inner, true, None).is_err());
+        assert!(app
+            .set_detail_override(file.clone(), false, Some(Detail::Outline))
+            .is_err());
+        assert_eq!(app.draft, draft);
+        assert_eq!(app.excerpt(&file), Some(&excerpt));
+        assert_eq!(app.effective_detail(&file), Detail::Compact);
+        app.set_detail_override(file.clone(), false, Some(Detail::PathOnly))
+            .unwrap();
+        assert_eq!(app.effective_detail(&file), Detail::PathOnly);
+        app.set_detail_override(file.clone(), false, None).unwrap();
+        assert_eq!(app.effective_detail(&file), Detail::Compact);
     }
 
     impl Fixture {
@@ -1255,6 +1405,7 @@ mod tests {
             Ok(GenerationSummary {
                 output_path: f.output.clone(),
                 clipboard: crate::context::SecondaryStatus::NotRequested,
+                detail: Default::default(),
                 recursive: false,
                 counts: Default::default(),
             }),
@@ -1355,6 +1506,7 @@ mod tests {
             Ok(GenerationSummary {
                 output_path: f.output.clone(),
                 clipboard: clipboard.clone(),
+                detail: Default::default(),
                 recursive: false,
                 counts: Default::default(),
             }),

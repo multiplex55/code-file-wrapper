@@ -15,6 +15,7 @@
 use crate::context::{
     Cancellation, Coverage, Detail, Progress, RelativeKey, SecondaryStatus, SelectionPolicy,
 };
+use crate::detail_transform::{self, DetailStats, SourceSize};
 use crate::file_ops::{
     discover_legacy, source_path, unambiguous_frame, verified_wrapper, WriteFolderTagsSummary,
     FOOTER,
@@ -55,6 +56,7 @@ pub(crate) struct ExportPlan {
     root_chain: DirectoryChain,
     entries: BTreeMap<RelativeKey, Representation>,
     legacy_recursive: Option<bool>,
+    annotate_original_lines: bool,
     destination: Destination,
     output_path: PathBuf,
     instructions: String,
@@ -96,6 +98,7 @@ pub(crate) fn prepare_plan(
     let root_chain = DirectoryChain::capture(&root)?;
     let destination = Destination::classify(&root_chain, &request.output_path)?;
     let mut entries = BTreeMap::new();
+    let mut annotate_original_lines = false;
     let legacy_recursive = match &request.selection {
         SelectionPolicy::LegacyExtensions {
             extensions,
@@ -129,7 +132,9 @@ pub(crate) fn prepare_plan(
         SelectionPolicy::Explicit {
             files,
             default_detail,
+            annotate_original_lines: annotate,
         } => {
+            annotate_original_lines = *annotate;
             if files.is_empty() {
                 return Err(Error::new(
                     ErrorKind::InvalidInput,
@@ -139,6 +144,15 @@ pub(crate) fn prepare_plan(
             for file in files {
                 cancel.check()?;
                 if let Coverage::Excerpts { lines, .. } = &file.coverage {
+                    if !file.detail.unwrap_or(*default_detail).accepts_excerpts() {
+                        return Err(Error::new(
+                            ErrorKind::InvalidInput,
+                            format!(
+                                "{:?}: this detail mode requires explicit whole-file coverage",
+                                file.key.as_path()
+                            ),
+                        ));
+                    }
                     if lines.is_empty() || lines.iter().any(|line| line.first > line.last) {
                         return Err(Error::new(
                             ErrorKind::InvalidInput,
@@ -189,6 +203,7 @@ pub(crate) fn prepare_plan(
         root_chain,
         entries,
         legacy_recursive,
+        annotate_original_lines,
         destination,
         output_path: request.output_path.clone(),
         instructions: combine_additional_commands(
@@ -205,6 +220,17 @@ pub struct GenerationSummary {
     pub counts: WriteFolderTagsSummary,
     pub recursive: bool,
     pub clipboard: SecondaryStatus,
+    pub(crate) detail: PackageDetail,
+}
+
+/// The shared renderer's source-versus-package accounting. Legacy callers
+/// don't request per-file detail records.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct PackageDetail {
+    pub files: BTreeMap<RelativeKey, DetailStats>,
+    pub before: SourceSize,
+    pub after: SourceSize,
+    pub overhead_bytes: usize,
 }
 
 /// Generates tagged output for a request without displaying GUI dialogs.
@@ -309,6 +335,7 @@ fn publish_plan(
         }
     }
     let counts = rendered.counts;
+    let detail = rendered.detail;
     plan.destination
         .publish(temporary, finalized, expected_bytes, cancel, || {
             boundary(Boundary::VerifyTemporary)
@@ -320,6 +347,7 @@ fn publish_plan(
         counts,
         recursive: plan.legacy_recursive.unwrap_or(false),
         clipboard: SecondaryStatus::NotRequested,
+        detail,
     })
 }
 
@@ -327,6 +355,7 @@ fn publish_plan(
 pub(crate) struct Rendered<'a> {
     pub(crate) counts: WriteFolderTagsSummary,
     sources: Vec<(&'a RelativeKey, Stamp, Fingerprint)>,
+    pub(crate) detail: PackageDetail,
 }
 
 fn excerpt_error(key: &RelativeKey, cause: impl std::fmt::Display) -> Error {
@@ -334,53 +363,6 @@ fn excerpt_error(key: &RelativeKey, cause: impl std::fmt::Display) -> Error {
         "Excerpt for {:?} is stale or unusable: {cause}. Refresh and rerun search to rebuild it, or explicitly select the whole current file.",
         key.as_path()
     ))
-}
-
-fn render_excerpts(
-    tag: &str,
-    contents: &str,
-    ranges: &[crate::context::OriginalLines],
-    cancel: &Cancellation,
-) -> io::Result<String> {
-    let mut out = Vec::new();
-    let mut next = 0;
-    let mut last = 0;
-    for (line, _, raw) in crate::source_span::lines(contents) {
-        last = line;
-        if line % 256 == 0 {
-            cancel.check()?;
-        }
-        if let Some(range) = ranges.get(next) {
-            if line == range.first.get() {
-                let after = if next == 0 {
-                    1
-                } else {
-                    ranges[next - 1].last.get() + 1
-                };
-                if after < line {
-                    writeln!(out, "[{tag}: omitted lines {after}-{}]", line - 1)?;
-                }
-                writeln!(out, "[{tag}: original lines {line}-{}]", range.last)?;
-            }
-            if line >= range.first.get() {
-                out.extend_from_slice(raw.as_bytes());
-                if line == range.last.get() {
-                    next += 1;
-                }
-            }
-        }
-    }
-    if next != ranges.len() {
-        return Err(Error::new(
-            ErrorKind::InvalidData,
-            "range exceeds original source",
-        ));
-    }
-    let end = ranges.last().expect("nonempty validated ranges").last.get();
-    if last > end {
-        writeln!(out, "[{tag}: omitted lines {}-{last}]", end + 1)?;
-    }
-    Ok(String::from_utf8(out).expect("constructed from UTF-8"))
 }
 
 /// The same complete stream can target a file or a preview sink. Callers must
@@ -393,18 +375,13 @@ pub(crate) fn render_plan<'a>(
 ) -> io::Result<Rendered<'a>> {
     let mut counts = WriteFolderTagsSummary::default();
     let mut sources = Vec::new();
+    let mut detail = PackageDetail::default();
     for (index, (key, representation)) in plan.entries.iter().enumerate() {
         progress(Progress::Rendering {
             processed: index,
             total: plan.entries.len(),
         });
         cancel.check()?;
-        if representation.detail != Detail::Full {
-            return Err(Error::new(
-                ErrorKind::Unsupported,
-                "reduced detail rendering is not yet supported",
-            ));
-        }
         let excerpt = matches!(representation.coverage, Coverage::Excerpts { .. });
         let Some(tag) = key.as_path().to_str() else {
             if excerpt {
@@ -482,28 +459,51 @@ pub(crate) fn render_plan<'a>(
             continue;
         }
         let digest = fingerprint(contents.as_bytes())?;
-        let rendered;
-        let body = match &representation.coverage {
-            Coverage::Full => contents.as_str(),
-            Coverage::Excerpts { revision, lines } => {
-                if contents.len() > crate::search::RETRY_LIMIT
-                    || contents.contains('\0')
-                    || digest != revision.0
-                {
-                    return Err(excerpt_error(
-                        key,
-                        "original bytes do not match the stored fingerprint",
-                    ));
-                }
-                rendered = render_excerpts(tag, &contents, lines, cancel).map_err(|error| {
-                    if error.kind() == ErrorKind::Interrupted {
-                        error
-                    } else {
-                        excerpt_error(key, error)
-                    }
-                })?;
-                &rendered
+        if let Coverage::Excerpts { revision, .. } = &representation.coverage {
+            if contents.len() > crate::search::RETRY_LIMIT
+                || contents.contains('\0')
+                || digest != revision.0
+            {
+                return Err(excerpt_error(
+                    key,
+                    "original bytes do not match the stored fingerprint",
+                ));
             }
+        }
+        let rendered;
+        let frame_bytes = 2 * tag.len() + "<>\n\n</>\n\n".len();
+        let body = if plan.legacy_recursive.is_some() {
+            let lines = crate::source_span::lines(&contents).count();
+            detail.before.bytes += contents.len();
+            detail.before.lines += lines;
+            detail.after = detail.before;
+            detail.overhead_bytes += frame_bytes;
+            contents.as_str()
+        } else {
+            let mut file = detail_transform::represent(
+                key.as_path(),
+                tag,
+                &contents,
+                &representation.coverage,
+                representation.detail,
+                cancel,
+            )
+            .map_err(|error| {
+                if !excerpt || error.kind() == ErrorKind::Interrupted {
+                    error
+                } else {
+                    excerpt_error(key, error)
+                }
+            })?;
+            rendered = file.render(&contents, plan.annotate_original_lines, cancel)?;
+            file.stats.overhead_bytes = rendered.len() - file.stats.after.bytes + frame_bytes;
+            detail.overhead_bytes += file.stats.overhead_bytes;
+            detail.before.bytes += file.stats.before.bytes;
+            detail.before.lines += file.stats.before.lines;
+            detail.after.bytes += file.stats.after.bytes;
+            detail.after.lines += file.stats.after.lines;
+            detail.files.insert(key.clone(), file.stats);
+            rendered.as_ref()
         };
         if plan.destination.is_in_root() && !unambiguous_frame(tag, body) {
             return Err(Error::new(
@@ -526,10 +526,16 @@ pub(crate) fn render_plan<'a>(
         ));
     }
     output.write_all(FOOTER.as_bytes())?;
+    detail.overhead_bytes += FOOTER.len();
     if !plan.instructions.trim().is_empty() {
         writeln!(output, "\n[Additional Commands]\n{}\n", plan.instructions)?;
+        detail.overhead_bytes += "\n[Additional Commands]\n\n\n".len() + plan.instructions.len();
     }
-    Ok(Rendered { counts, sources })
+    Ok(Rendered {
+        counts,
+        sources,
+        detail,
+    })
 }
 
 fn combine_additional_commands<'a>(
@@ -592,8 +598,9 @@ mod tests {
     fn explicit_plan_is_exact_sorted_frozen_and_cannot_truncate() -> io::Result<()> {
         let temp = tempdir()?;
         let root = temp.path();
+        let hidden = ".hidden/日本語";
         fs::create_dir(root.join(".hidden"))?;
-        for file in ["README", "sibling.rs", ".hidden/日本語"] {
+        for file in ["README", "sibling.rs", hidden] {
             fs::write(root.join(file), "synthetic")?;
         }
         let output = root.join("existing.txt");
@@ -601,29 +608,24 @@ mod tests {
         let mut readme = selected("README");
         readme.detail = Some(Detail::Full);
         request.selection = SelectionPolicy::Explicit {
-            files: vec![readme.clone(), selected(".hidden/日本語"), readme],
-            default_detail: Detail::Reduced,
+            files: vec![readme.clone(), selected(hidden), readme],
+            default_detail: Detail::Compact,
+            annotate_original_lines: false,
         };
         let plan = prepare_plan(&request, &Cancellation::default(), |_| {})?;
         fs::write(root.join("added.rs"), "not selected")?;
         let keys: Vec<_> = plan.entries.keys().map(RelativeKey::as_path).collect();
-        assert_eq!(keys, [Path::new(".hidden/日本語"), Path::new("README")]);
+        assert_eq!(keys, [Path::new(hidden), Path::new("README")]);
         assert_eq!(plan.entries[&selected("README").key].detail, Detail::Full);
-        assert_eq!(
-            plan.entries[&selected(".hidden/日本語").key].detail,
-            Detail::Reduced
-        );
-        assert_eq!(
-            render_plan(&plan, Vec::new(), &Cancellation::default(), |_| {})
-                .unwrap_err()
-                .kind(),
-            ErrorKind::Unsupported
-        );
-        assert_eq!(
-            generate_tag_output(request).unwrap_err().kind(),
-            ErrorKind::Unsupported
-        );
-        assert!(!output.exists());
+        assert_eq!(plan.entries[&selected(hidden).key].detail, Detail::Compact);
+        let summary = generate_tag_output(request)?;
+        let fallback = &summary.detail.files[&selected(hidden).key];
+        assert_eq!(fallback.actual, Detail::Full);
+        assert!(fallback.fallback.unwrap().contains("No syntax adapter"));
+        assert_eq!(summary.counts.files_written, 2);
+        let saved = fs::read_to_string(output)?;
+        assert!(saved.contains("Compact source; using Full source"));
+        assert!(!saved.contains("added.rs") && !saved.contains("sibling.rs"));
         Ok(())
     }
 
@@ -652,6 +654,7 @@ mod tests {
             request.selection = SelectionPolicy::Explicit {
                 files,
                 default_detail: Detail::Full,
+                annotate_original_lines: false,
             };
             assert_eq!(
                 prepare_plan(&request, &Cancellation::default(), |_| {})
@@ -663,6 +666,7 @@ mod tests {
         request.selection = SelectionPolicy::Explicit {
             files: vec![excerpt(1), excerpt(1)],
             default_detail: Detail::Full,
+            annotate_original_lines: false,
         };
         let plan = prepare_plan(&request, &Cancellation::default(), |_| {})?;
         assert_eq!(plan.entries[&full.key].coverage, excerpt(1).coverage);
@@ -683,6 +687,7 @@ mod tests {
         request.selection = SelectionPolicy::Explicit {
             files: vec![selected(".git/secret.rs")],
             default_detail: Detail::Full,
+            annotate_original_lines: false,
         };
         let cancel = Cancellation::default();
         assert_eq!(
@@ -1158,6 +1163,7 @@ mod tests {
         req.selection = SelectionPolicy::Explicit {
             files: vec![selected("README")],
             default_detail: Detail::Full,
+            annotate_original_lines: false,
         };
         assert_eq!(generate_tag_output(req.clone())?.counts.files_written, 1);
         let saved = fs::read(&output)?;
@@ -1167,6 +1173,88 @@ mod tests {
             .to_string()
             .contains("no usable"));
         assert_eq!(fs::read(output)?, saved);
+        Ok(())
+    }
+
+    #[test]
+    fn explicit_detail_output_accounts_for_every_byte_without_editing_source() -> io::Result<()> {
+        let temp = tempdir()?;
+        let root = temp.path().join("project");
+        fs::create_dir(&root)?;
+        let path = root.join("lib.rs");
+        let output = root.join("out.txt");
+        let source = "/// π\r\npub fn a() {42;}\r\n";
+        fs::write(&path, source)?;
+        let before = fingerprint(fs::read(&path)?.as_slice())?;
+        let mut req = request(root, output.clone());
+        req.additional_commands = "Synthetic instruction".into();
+        for annotate_original_lines in [false, true] {
+            req.selection = SelectionPolicy::Explicit {
+                files: vec![selected("lib.rs")],
+                default_detail: Detail::Outline,
+                annotate_original_lines,
+            };
+            let summary = generate_tag_output(req.clone())?;
+            let contents = fs::read_to_string(&output)?;
+            let view = &summary.detail.files[&selected("lib.rs").key];
+            assert_eq!(view.actual, Detail::Outline);
+            assert_eq!(
+                view.before,
+                SourceSize {
+                    bytes: source.len(),
+                    lines: 2
+                }
+            );
+            assert_eq!(
+                view.after,
+                SourceSize {
+                    bytes: source.len() - 3,
+                    lines: 2
+                }
+            );
+            assert_eq!(
+                summary.detail.after.bytes + summary.detail.overhead_bytes,
+                contents.len()
+            );
+            let first = if annotate_original_lines {
+                "[L1] /// π\r\n"
+            } else {
+                "/// π\r\n"
+            };
+            assert!(contents.starts_with(&format!("<lib.rs>\n{first}")));
+            assert!(contents.contains("\n[lib.rs: omitted implementation (original lines 2-2)]\n"));
+            assert_eq!(fingerprint(fs::read(&path)?.as_slice())?, before);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn incompatible_excerpt_rejected_and_path_only_still_checks_revision() -> io::Result<()> {
+        let temp = tempdir()?;
+        let root = temp.path().join("project");
+        fs::create_dir(&root)?;
+        fs::write(root.join("lib.rs"), "fn changed() {}")?;
+        let mut req = request(root, temp.path().join("out.txt"));
+        let mut file = selected("lib.rs");
+        file.coverage = Coverage::Excerpts {
+            revision: ContentRevision([0; 32]),
+            lines: vec![crate::source_span::range(1, 1)],
+        };
+        for mode in [Detail::Outline, Detail::PublicInterface, Detail::PathOnly] {
+            req.selection = SelectionPolicy::Explicit {
+                files: vec![file.clone()],
+                default_detail: mode,
+                annotate_original_lines: true,
+            };
+            let error = generate_tag_output(req.clone()).unwrap_err();
+            if mode == Detail::PathOnly {
+                assert!(error.to_string().contains("stale or unusable"));
+            } else {
+                assert_eq!(error.kind(), ErrorKind::InvalidInput);
+                assert!(error.to_string().contains("explicit whole-file coverage"));
+            }
+            assert!(!req.output_path.exists());
+        }
         Ok(())
     }
 
