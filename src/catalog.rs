@@ -249,13 +249,13 @@ fn same_path(left: &Path, right: &Path) -> bool {
 }
 
 #[derive(Default)]
-struct Artifacts {
+pub(crate) struct Artifacts {
     paths: Vec<PathBuf>,
     identities: Vec<Identity>,
 }
 
 impl Artifacts {
-    fn load(paths: &[PathBuf], root: &Path, cancel: &Cancellation) -> io::Result<Self> {
+    pub(crate) fn load(paths: &[PathBuf], root: &Path, cancel: &Cancellation) -> io::Result<Self> {
         let mut result = Self::default();
         for path in paths {
             cancel.check()?;
@@ -303,6 +303,10 @@ impl Artifacts {
                 .paths
                 .iter()
                 .any(|candidate| same_path(path, candidate))
+    }
+
+    pub(crate) fn blocks(&self, path: &Path, identity: Identity) -> bool {
+        self.excludes(path) || self.identities.contains(&identity)
     }
 }
 

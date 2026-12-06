@@ -86,11 +86,13 @@ pub(crate) struct Controller {
     pub rows: Vec<Entry>,
     index: BTreeMap<RelativeKey, usize>,
     file_choices: BTreeMap<RelativeKey, bool>,
+    search_choices: BTreeMap<RelativeKey, crate::search::Revision>,
     folder_rules: BTreeMap<RelativeKey, bool>,
     selected: BTreeSet<RelativeKey>,
     inherit: bool,
     extensions: Option<Vec<String>>,
     catalog_epoch: u64,
+    search_catalog_epoch: u64,
     project_epoch: u64,
     selection_revision: u64,
     catalog: CatalogJob,
@@ -128,11 +130,13 @@ impl Controller {
             rows: vec![],
             index: BTreeMap::new(),
             file_choices: BTreeMap::new(),
+            search_choices: BTreeMap::new(),
             folder_rules: BTreeMap::new(),
             selected: BTreeSet::new(),
             inherit: true,
             extensions: None,
             catalog_epoch: 0,
+            search_catalog_epoch: 0,
             project_epoch: 0,
             selection_revision: 0,
             catalog: CatalogJob::new(move || notify())?,
@@ -167,6 +171,7 @@ impl Controller {
 
     fn submit(&mut self, root: ScanRoot, output: &Path, only: Option<Vec<RelativeKey>>) {
         self.revision += 1;
+        self.search_catalog_epoch = self.search_catalog_epoch.saturating_add(1);
         if let Some((_, job)) = &self.drop_job {
             job.cancel.cancel();
         }
@@ -343,6 +348,7 @@ impl Controller {
                 });
                 if different || only.is_some() {
                     self.file_choices.clear();
+                    self.search_choices.clear();
                     self.folder_rules.clear();
                     self.inherit = only.is_none();
                 }
@@ -527,6 +533,7 @@ impl Controller {
     fn prune_removed_choices(&mut self) {
         let index = &self.index;
         self.file_choices.retain(|key, _| index.contains_key(key));
+        self.search_choices.retain(|key, _| index.contains_key(key));
         let index = &self.index;
         let rows = &self.rows;
         self.folder_rules.retain(|key, _| {
@@ -625,6 +632,7 @@ impl Controller {
             return;
         }
         self.file_choices.insert(key.clone(), selected);
+        self.search_choices.remove(&key);
         if selected {
             if self.selected.insert(key) {
                 self.selection_revision = self.selection_revision.saturating_add(1);
@@ -637,6 +645,132 @@ impl Controller {
         self.changed();
     }
 
+    #[allow(dead_code)] // Used by the native search UI in the next handoff.
+    pub fn search_choice(&self, key: &RelativeKey) -> Option<(crate::search::Revision, bool)> {
+        Some((*self.search_choices.get(key)?, *self.file_choices.get(key)?))
+    }
+
+    pub(super) fn search_revision_current(&self, revision: crate::search::Revision) -> bool {
+        !self.closing
+            && self.scan.is_none()
+            && self
+                .root
+                .as_ref()
+                .is_some_and(|root| root.identity == revision.root)
+            && self.project_epoch == revision.project
+            && self.search_catalog_epoch == revision.catalog
+            && revision
+                .selection
+                .is_none_or(|selection| selection == self.selection_revision)
+    }
+
+    pub(super) fn search_request(
+        &self,
+        query: &crate::search::Query,
+        matcher: crate::search::Matcher,
+        sequence: u64,
+        retry: Option<&RelativeKey>,
+    ) -> Result<crate::search::Request, String> {
+        let root = self
+            .root
+            .clone()
+            .ok_or("Load a project before searching.")?;
+        if self.scan.is_some() || self.closing {
+            return Err("Wait for the catalog to settle before searching.".into());
+        }
+        let mut candidates = self.rows.iter().filter(|entry| {
+            retry.is_none_or(|key| *key == entry.key)
+                && query.includes(entry, self.selected(&entry.key))
+        });
+        let mut entries: Vec<_> = candidates
+            .by_ref()
+            .take(crate::search::CANDIDATE_LIMIT)
+            .cloned()
+            .collect();
+        let candidates_capped = candidates.next().is_some();
+        if retry.is_some() && entries.len() != 1 {
+            return Err("This file is no longer in the current search scope.".into());
+        }
+        entries.sort_unstable_by(|left, right| left.key.cmp(&right.key));
+        let mut artifacts: Vec<_> = self.artifacts.iter().cloned().collect();
+        if !self.catalog_output.as_os_str().is_empty() {
+            artifacts.push(self.cwd.join(&self.catalog_output));
+        }
+        Ok(crate::search::Request {
+            revision: crate::search::Revision {
+                root: root.identity,
+                project: self.project_epoch,
+                catalog: self.search_catalog_epoch,
+                query: sequence,
+                selection: query
+                    .selection_dependent()
+                    .then_some(self.selection_revision),
+            },
+            root,
+            entries,
+            artifacts,
+            discovery_complete: self.complete,
+            candidates_capped,
+            retry: retry.is_some(),
+            matcher,
+        })
+    }
+
+    pub(super) fn apply_search_result(
+        &mut self,
+        result: &crate::search::Results,
+        action: crate::search_job::Action,
+        target: crate::search_job::Target<'_>,
+    ) -> Result<usize, &'static str> {
+        use crate::search_job::{Action, Target};
+        let revision = result.revision;
+        if !self.search_revision_current(revision) {
+            return Err("Search selection target is stale or no longer eligible.");
+        }
+        if action == Action::Replace
+            && (!self.complete || !result.complete() || result.single_file_retry)
+        {
+            return Err("Replacement requires fresh, complete results for the full query.");
+        }
+        let chosen = match target {
+            Target::AllAdmitted => None,
+            Target::Chosen(keys) => Some(keys),
+        };
+        let keys: BTreeSet<_> = result
+            .rows
+            .iter()
+            .filter(|row| row.admitted && chosen.is_none_or(|keys| keys.contains(&row.key)))
+            .map(|row| row.key.clone())
+            .collect();
+        if chosen.is_some_and(|chosen| chosen.len() != keys.len())
+            || keys.iter().any(|key| !self.admitted(key))
+        {
+            return Err("Some chosen files are not eligible matches in the current result.");
+        }
+        if keys.is_empty() || (action == Action::Toggle && keys.len() != 1) {
+            return Err("Choose eligible matches (exactly one for Toggle).");
+        }
+        if action == Action::Replace {
+            self.file_choices.clear();
+            self.search_choices.clear();
+            self.folder_rules.clear();
+            self.inherit = false;
+        }
+        let count = keys.len();
+        for key in keys {
+            let include = match action {
+                Action::Add | Action::Replace => true,
+                Action::Remove => false,
+                Action::Toggle => !self.selected(&key),
+            };
+            self.search_choices.insert(key.clone(), revision);
+            self.file_choices.insert(key, include);
+        }
+        self.recompute_selected();
+        self.changed();
+        Ok(count)
+    }
+
     /// A folder rule affects every current and later eligible descendant,
     /// independent of view state. It replaces older nested rules and exact
     /// descendant choices; later per-file choices remain more specific until
@@ -646,6 +780,8 @@ impl Controller {
             return;
         }
         self.file_choices
+            .retain(|key, _| !key.as_path().starts_with(folder.as_path()));
+        self.search_choices
             .retain(|key, _| !key.as_path().starts_with(folder.as_path()));
         self.folder_rules
             .retain(|key, _| !key.as_path().starts_with(folder.as_path()));
@@ -663,6 +799,7 @@ impl Controller {
             return;
         }
         self.file_choices.clear();
+        self.search_choices.clear();
         self.folder_rules.clear();
         self.inherit = false;
         if include_file {
@@ -681,6 +818,7 @@ impl Controller {
             return false;
         }
         self.file_choices.clear();
+        self.search_choices.clear();
         self.folder_rules.clear();
         self.inherit = false;
         self.file_choices.extend(
@@ -704,6 +842,7 @@ impl Controller {
             return;
         }
         self.file_choices.clear();
+        self.search_choices.clear();
         self.folder_rules.clear();
         self.inherit = true;
         self.recompute_selected();
@@ -775,6 +914,7 @@ impl Controller {
         match result {
             Ok(summary) => {
                 self.artifacts.insert(summary.output_path.clone());
+                self.search_catalog_epoch = self.search_catalog_epoch.saturating_add(1);
                 self.saved = Some(Saved { draft, summary });
                 self.export_status = "Export saved.".into();
             }

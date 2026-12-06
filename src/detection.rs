@@ -402,7 +402,7 @@ fn observe_extension(
     }
 }
 
-fn language_for_path(path: &Path) -> Option<LanguageKind> {
+pub(crate) fn language_for_path(path: &Path) -> Option<LanguageKind> {
     path.extension().and_then(language_for_extension)
 }
 

@@ -3,16 +3,17 @@ use crate::{
     app_job::Job,
     catalog::{Entry, EntryKind, EntryState, ResolvedRoot},
     context::{Cancellation, RelativeKey},
-    publication::{inspect, DirectoryChain, Identity},
+    publication::Identity,
+    source_read,
 };
 use std::{
-    io::{self, Error, ErrorKind, Read},
+    io::{self, Error, ErrorKind},
     ops::Range,
     path::Path,
     sync::Arc,
 };
 
-pub(crate) const MAX_PREVIEW_BYTES: usize = 256 * 1024;
+pub(crate) const MAX_PREVIEW_BYTES: usize = source_read::DEFAULT_SOURCE_BYTES;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum HighlightKind {
@@ -371,50 +372,16 @@ fn read_preview(
     revision: PreviewRevision,
     cancel: &Cancellation,
 ) -> io::Result<PreviewDocument> {
-    cancel.check()?;
-    let root_chain = DirectoryChain::capture(&root.path)?;
-    if root_chain.leaf() != root.identity {
-        return Err(Error::other(
-            "project directory changed; reload before previewing",
-        ));
-    }
-    let mut file = root_chain.open_source(&root.path, &entry.key)?;
-    let before = inspect(&file)?;
-    let metadata = file.metadata()?;
-    let source_bytes = metadata.len();
-    let source_modified = metadata.modified().ok();
-    if entry
-        .identity
-        .is_some_and(|identity| identity != before.identity)
-        || entry.bytes.is_some_and(|size| size != source_bytes)
-        || entry
-            .modified
-            .is_some_and(|modified| Some(modified) != source_modified)
-    {
-        return Err(Error::other(
-            "source changed since discovery; refresh the project and retry",
-        ));
-    }
-
-    let mut bytes = Vec::with_capacity(MAX_PREVIEW_BYTES + 1);
-    (&mut file)
-        .take((MAX_PREVIEW_BYTES + 1) as u64)
-        .read_to_end(&mut bytes)?;
-    cancel.check()?;
-    if inspect(&file)? != before
-        || inspect(&root_chain.open_source(&root.path, &entry.key)?)? != before
-    {
-        return Err(Error::other(
-            "source changed while the preview was being read; refresh and retry",
-        ));
-    }
-    root_chain.check()?;
-
-    let truncated = bytes.len() > MAX_PREVIEW_BYTES || source_bytes > MAX_PREVIEW_BYTES as u64;
-    if bytes.len() > MAX_PREVIEW_BYTES {
-        bytes.truncate(MAX_PREVIEW_BYTES);
-    }
-    let text = decode_preview(bytes, truncated)?;
+    let source = source_read::Guard::capture(root, cancel)?.read(
+        entry,
+        MAX_PREVIEW_BYTES,
+        true,
+        None,
+        cancel,
+    )?;
+    let truncated = source.truncated;
+    let source_bytes = source.size;
+    let text = decode_preview(source.bytes, truncated)?;
     let line_count = text.lines().count();
     let preview_bytes = text.len();
     let highlights = highlight_spans(&text, entry.key.as_path());
@@ -603,7 +570,7 @@ mod tests {
     use crate::{
         catalog_policy::Reason,
         detection::RowDetection,
-        publication::{open_file, DirectoryChain},
+        publication::{inspect, open_file, DirectoryChain},
     };
     use std::{fs, path::PathBuf, sync::mpsc, time::Duration};
 

@@ -14,6 +14,9 @@ use crate::{
     tree::{FileTree, SelectionCounts, TriState, VisibleRow, ROW_HEIGHT},
 };
 use eframe::egui;
+#[path = "gui_search.rs"]
+mod gui_search;
+use gui_search::{SearchPanel, SearchPreview};
 use rfd::FileDialog;
 use std::{
     io,
@@ -39,13 +42,13 @@ pub(crate) struct ContextApp {
     manage_presets: bool,
     manage_groups: bool,
     compact_tab: CompactTab,
+    center_tab: CenterTab,
     preview: PreviewState,
     group_can_save: bool,
     group_save_status: Option<String>,
     preset_can_save: bool,
     preset_save_status: Option<String>,
-    search_request: Option<PendingSearchRequest>,
-    search_notice: Option<String>,
+    search: SearchPanel,
     context_feedback: Option<String>,
     context_action_revision: u64,
     editor_executable: Option<PathBuf>,
@@ -57,21 +60,16 @@ pub(crate) struct ContextApp {
 enum CompactTab {
     #[default]
     Files,
+    Search,
     Preview,
     Settings,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum SearchScopeRequest {
-    Project,
-    Directory(RelativeKey),
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct PendingSearchRequest {
-    project_epoch: u64,
-    scope: SearchScopeRequest,
-    advanced: bool,
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum CenterTab {
+    Search,
+    #[default]
+    Preview,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -136,7 +134,8 @@ impl ContextApp {
         prefs: Preferences,
         settings_error: Option<String>,
     ) -> io::Result<Self> {
-        let ctx = ctx.clone();
+        let model_ctx = ctx.clone();
+        let search_ctx = ctx.clone();
         let group_load = load_filetypes_for_gui();
         let groups = group_load
             .groups
@@ -147,7 +146,7 @@ impl ContextApp {
         let preset_load = load_presets_for_gui();
         let next_group_id = groups.len() as u64 + 1;
         Ok(Self {
-            model: Controller::new(cwd, prefs, Arc::new(move || ctx.request_repaint()))?,
+            model: Controller::new(cwd, prefs, Arc::new(move || model_ctx.request_repaint()))?,
             tree: FileTree::default(),
             tree_widgets: Vec::new(),
             settings_path,
@@ -164,13 +163,13 @@ impl ContextApp {
             manage_presets: false,
             manage_groups: false,
             compact_tab: CompactTab::Files,
+            center_tab: CenterTab::Preview,
             preview: PreviewState::default(),
             group_can_save: group_load.can_save,
             group_save_status: group_load.issue,
             preset_can_save: preset_load.can_save,
             preset_save_status: preset_load.issue,
-            search_request: None,
-            search_notice: None,
+            search: SearchPanel::new(Arc::new(move || search_ctx.request_repaint())),
             context_feedback: None,
             context_action_revision: 0,
             editor_executable: None,
@@ -291,14 +290,6 @@ impl ContextApp {
         }
         if let Some(error) = &self.model.input_error {
             ui.colored_label(ui.visuals().error_fg_color, error);
-        }
-        if let Some(notice) = self.search_notice.clone() {
-            ui.horizontal_wrapped(|ui| {
-                ui.colored_label(ui.visuals().warn_fg_color, &notice);
-                if ui.small_button("Dismiss").clicked() {
-                    self.search_notice = None;
-                }
-            });
         }
         ui.horizontal_wrapped(|ui| {
             if self.model.is_scanning() {
@@ -604,8 +595,16 @@ impl ContextApp {
         self.tree.set_focused(Some(key.clone()));
         if let Some(line) = line {
             self.preview.request_line_jump(key, line);
+        } else {
+            // Filename/path searches have no source coordinate. Do not leave a
+            // previous content hit queued as though it belonged to this result.
+            self.preview.pending_line = None;
+            self.preview.pending_line_key = None;
+            self.preview.line_input.clear();
+            self.preview.jump_notice = None;
         }
         self.compact_tab = CompactTab::Preview;
+        self.center_tab = CenterTab::Preview;
         if !compact_layout(ctx.screen_rect().width()) {
             ctx.memory_mut(|memory| {
                 memory.request_focus(tree_anchor_id(self.model.project_epoch()))
@@ -613,36 +612,10 @@ impl ContextApp {
         }
     }
 
-    fn request_search(&mut self, advanced: bool) {
-        let project_epoch = self.model.project_epoch();
-        let scope = self
-            .search_request
-            .as_ref()
-            .filter(|request| request.project_epoch == project_epoch)
-            .map(|request| request.scope.clone())
-            .unwrap_or(SearchScopeRequest::Project);
-        self.search_request = Some(PendingSearchRequest {
-            project_epoch,
-            scope,
-            advanced,
-        });
-        self.search_notice = Some(if advanced {
-            "Advanced repository search is not available yet; no search was run.".into()
-        } else {
-            "Repository search is not available yet; Filter tree only changes visible rows.".into()
-        });
-    }
-
-    fn set_search_scope(&mut self, directory: RelativeKey) {
-        self.search_request = Some(PendingSearchRequest {
-            project_epoch: self.model.project_epoch(),
-            scope: SearchScopeRequest::Directory(directory.clone()),
-            advanced: false,
-        });
-        self.search_notice = Some(format!(
-            "M4 directory scope set to {}; no search was run.",
-            directory.as_path().display()
-        ));
+    fn focus_search(&mut self, ctx: &egui::Context, advanced: bool) {
+        self.search.focus_query(ctx, advanced);
+        self.compact_tab = CompactTab::Search;
+        self.center_tab = CenterTab::Search;
     }
 
     fn set_context_feedback(&mut self, message: impl Into<String>) {
@@ -799,32 +772,6 @@ impl ContextApp {
 
     fn files(&mut self, ui: &mut egui::Ui) {
         ui.heading("Project files");
-        ui.horizontal_wrapped(|ui| {
-            ui.strong("Repository search");
-            ui.label("Not available until M4; the tree filter below only changes visibility.");
-        });
-        if let Some(request) = self.search_request.clone() {
-            let scope = match request.scope {
-                SearchScopeRequest::Project => "entire eligible project".to_owned(),
-                SearchScopeRequest::Directory(key) => {
-                    format!("directory {}", key.as_path().display())
-                }
-            };
-            ui.horizontal_wrapped(|ui| {
-                ui.label(format!(
-                    "Pending M4 {} request · scope: {scope} · no search has run",
-                    if request.advanced {
-                        "advanced search"
-                    } else {
-                        "repository search"
-                    }
-                ));
-                if ui.small_button("Clear pending scope").clicked() {
-                    self.search_request = None;
-                    self.search_notice = None;
-                }
-            });
-        }
         ui.label("Check files to include. Drop a folder to load it, or files to select them.");
         ui.horizontal(|ui| {
             let response = ui.add(
@@ -1122,7 +1069,6 @@ impl ContextApp {
                                     });
                                     let directory_entry = entry.is_some_and(|entry| {
                                         entry.kind == EntryKind::Directory
-                                            && entry.state == EntryState::Admitted
                                     });
                                     response.context_menu(|menu| {
                                         menu.label(row.key.as_path().display().to_string());
@@ -1257,9 +1203,7 @@ impl ContextApp {
                                             if menu
                                                 .add_enabled(
                                                     directory_entry,
-                                                    egui::Button::new(
-                                                        "Search within directory… (M4 scope only)",
-                                                    ),
+                                                    egui::Button::new("Search within directory…"),
                                                 )
                                                 .clicked()
                                             {
@@ -1348,7 +1292,10 @@ impl ContextApp {
                     self.open_context_folder(&key, is_directory, ui.ctx())
                 }
                 TreeAction::CopyPath { key, absolute } => self.copy_context_path(&key, absolute),
-                TreeAction::SearchScope(key) => self.set_search_scope(key),
+                TreeAction::SearchScope(key) => {
+                    self.search.set_subtree_scope(key, &self.model);
+                    self.focus_search(ui.ctx(), false);
+                }
             }
         }
         self.reconcile_tree_focus(ui.ctx(), rendered_widgets);
@@ -2519,6 +2466,7 @@ impl eframe::App for ContextApp {
         if ctx.input(|i| i.viewport().close_requested()) {
             self.model.close();
             self.preview.clear();
+            self.search.cancel();
             if self.model.export.is_some() {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             }
@@ -2530,14 +2478,7 @@ impl eframe::App for ContextApp {
         }
         self.poll_context_launch();
         self.sync_tree();
-        if self
-            .search_request
-            .as_ref()
-            .is_some_and(|request| request.project_epoch != self.model.project_epoch())
-        {
-            self.search_request = None;
-            self.search_notice = None;
-        }
+        self.search.poll(&self.model, ctx);
         self.sync_preview_target(ctx);
         if self.model.closing && self.model.export.is_none() {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -2552,11 +2493,9 @@ impl eframe::App for ContextApp {
                 ctx.input_mut(|input| {
                     input.consume_key(egui::Modifiers::NONE, egui::Key::Escape);
                 });
-            } else if !ctx.wants_keyboard_input()
-                && (self.search_request.is_some() || self.search_notice.is_some())
+            } else if self.search.escape(ctx)
+                || (!ctx.wants_keyboard_input() && self.search.escape_unfocused())
             {
-                self.search_request = None;
-                self.search_notice = None;
                 ctx.input_mut(|input| {
                     input.consume_key(egui::Modifiers::NONE, egui::Key::Escape);
                 });
@@ -2572,7 +2511,7 @@ impl eframe::App for ContextApp {
                 ctx.memory_mut(|m| m.request_focus(egui::Id::new("project-path")));
             }
             if ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::F)) {
-                self.request_search(ctx.input(|i| i.modifiers.shift));
+                self.focus_search(ctx, ctx.input(|i| i.modifiers.shift));
             }
             if ctx.input(|i| i.key_pressed(egui::Key::F5)) {
                 self.model.refresh(&self.output());
@@ -2590,6 +2529,16 @@ impl eframe::App for ContextApp {
             }
         }
         egui::TopBottomPanel::top("project").show(ctx, |ui| self.toolbar(ui));
+        let search_changed = egui::TopBottomPanel::top("repository-search")
+            .resizable(true)
+            .height_range(72.0..=280.0)
+            .default_height(116.0)
+            .show(ctx, |ui| self.search.show_bar(ui, &self.model, ctx))
+            .inner;
+        if search_changed {
+            self.compact_tab = CompactTab::Search;
+            self.center_tab = CenterTab::Search;
+        }
         let output_height = self.model.prefs.output_height;
         let output_panel = egui::TopBottomPanel::bottom("output")
             .resizable(true)
@@ -2606,16 +2555,25 @@ impl eframe::App for ContextApp {
         self.model
             .prefs
             .remember_output_height(output_panel.response.rect.height());
+        let mut preview_request: Option<SearchPreview> = None;
         if compact_layout(ctx.screen_rect().width()) {
             egui::CentralPanel::default().show(ctx, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     ui.selectable_value(&mut self.compact_tab, CompactTab::Files, "Files");
+                    ui.selectable_value(
+                        &mut self.compact_tab,
+                        CompactTab::Search,
+                        "Search results",
+                    );
                     ui.selectable_value(&mut self.compact_tab, CompactTab::Preview, "Preview");
                     ui.selectable_value(&mut self.compact_tab, CompactTab::Settings, "Settings");
                 });
                 ui.separator();
                 match self.compact_tab {
                     CompactTab::Files => self.files(ui),
+                    CompactTab::Search => {
+                        preview_request = self.search.results_ui(ui, &mut self.model);
+                    }
                     CompactTab::Preview => self.preview(ui),
                     CompactTab::Settings => {
                         egui::ScrollArea::vertical().show(ui, |ui| self.settings(ui));
@@ -2639,8 +2597,25 @@ impl eframe::App for ContextApp {
                 tree_panel.response.rect.width(),
                 settings_panel.response.rect.width(),
             );
-            egui::CentralPanel::default().show(ctx, |ui| self.preview(ui));
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.selectable_value(&mut self.center_tab, CenterTab::Search, "Search results");
+                    ui.selectable_value(&mut self.center_tab, CenterTab::Preview, "Source preview");
+                });
+                ui.separator();
+                match self.center_tab {
+                    CenterTab::Search => {
+                        preview_request = self.search.results_ui(ui, &mut self.model);
+                    }
+                    CenterTab::Preview => self.preview(ui),
+                }
+            });
         }
+        if let Some(request) = preview_request {
+            self.open_preview_at(request.key, request.line, ctx);
+            self.sync_preview_target(ctx);
+        }
+        self.sync_tree();
         self.managers(ctx);
     }
 }
@@ -2649,6 +2624,7 @@ impl Drop for ContextApp {
     fn drop(&mut self) {
         self.model.close();
         self.preview.clear();
+        self.search.cancel();
         if let Some(job) = &self.context_launch {
             job.work.cancel.cancel();
         }
@@ -2688,6 +2664,8 @@ mod tests {
         }
         let output = cwd.join("out.txt");
         let (send, wake) = mpsc::channel();
+        let egui_ctx = egui::Context::default();
+        let search_ctx = egui_ctx.clone();
         let model = Controller::new(
             cwd,
             Preferences::default(),
@@ -2714,13 +2692,13 @@ mod tests {
             manage_presets: false,
             manage_groups: false,
             compact_tab: CompactTab::Files,
+            center_tab: CenterTab::Preview,
             preview: PreviewState::default(),
             group_can_save: true,
             group_save_status: None,
             preset_can_save: true,
             preset_save_status: None,
-            search_request: None,
-            search_notice: None,
+            search: SearchPanel::new(Arc::new(move || search_ctx.request_repaint())),
             context_feedback: None,
             context_action_revision: 0,
             editor_executable: None,
@@ -2737,7 +2715,7 @@ mod tests {
                 .expect("synthetic catalog worker did not signal");
         }
         app.sync_tree();
-        (app, fixture, egui::Context::default())
+        (app, fixture, egui_ctx)
     }
 
     fn run_tree_frame(app: &mut ContextApp, ctx: &egui::Context, events: Vec<egui::Event>) {
@@ -3107,6 +3085,20 @@ mod tests {
         assert_eq!(ctx.memory(|memory| memory.focused()), Some(text_id));
         assert_eq!(app.tree.focused(), Some(&key));
         assert_eq!(app.model.selected_keys(), &selected_before);
+    }
+
+    #[test]
+    fn filename_path_search_preview_does_not_reuse_a_previous_original_line_jump() {
+        let (mut app, _fixture, ctx) = headless_app(3);
+        let key = relative("file-0000.rs");
+        app.preview.pending_line = Some(17);
+        app.preview.pending_line_key = Some(key.clone());
+        app.preview.line_input = "17".into();
+        app.open_preview_at(key.clone(), None, &ctx);
+        assert_eq!(app.tree.focused(), Some(&key));
+        assert_eq!(app.preview.pending_line, None);
+        assert_eq!(app.preview.pending_line_key, None);
+        assert!(app.preview.line_input.is_empty());
     }
 
     #[test]

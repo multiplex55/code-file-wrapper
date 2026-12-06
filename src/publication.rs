@@ -17,7 +17,7 @@ pub(crate) struct Identity(u64, u64);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Stamp {
     pub(crate) identity: Identity,
-    links: u64,
+    pub(crate) links: u64,
     size: u64,
     modified: SystemTime,
 }
