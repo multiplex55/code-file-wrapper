@@ -612,6 +612,7 @@ fn reason_label(reason: &crate::catalog_policy::Reason) -> String {
         crate::catalog_policy::Reason::Smart(reason) => format!("smart exclusion: {reason}"),
         crate::catalog_policy::Reason::Ordinary => "no exclusion rule".into(),
         crate::catalog_policy::Reason::Unreadable => "entry could not be read".into(),
+        crate::catalog_policy::Reason::NonRecursive => "outside root-only scan scope".into(),
     }
 }
 

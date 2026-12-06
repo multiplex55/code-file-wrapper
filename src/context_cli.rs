@@ -125,9 +125,9 @@ settings! {
     ext: Vec<String> = Vec::new();
     #[arg(long, help_heading = "Selection", help = "Root-relative file (repeatable)")]
     include_file: Vec<PathBuf> = Vec::new();
-    #[arg(long, help_heading = "Selection", help = "Root-relative include glob (repeatable)")]
+    #[arg(long, help_heading = "Selection", help = "Root-relative include glob with '/' separators (repeatable; use **/ for any depth)")]
     include: Vec<String> = Vec::new();
-    #[arg(long, help_heading = "Selection", help = "Root-relative exclude glob (repeatable)")]
+    #[arg(long, help_heading = "Selection", help = "Root-relative exclude glob with '/' separators (repeatable; use **/ for any depth)")]
     exclude: Vec<String> = Vec::new();
     #[arg(long, action = clap::ArgAction::SetTrue, help_heading = "Selection")]
     recursive: bool = true;
@@ -863,9 +863,22 @@ pub(crate) fn run(args: ContextArgs) -> i32 {
             );
             0
         }
-        Ok(Invocation::Generate(_settings)) => {
-            eprintln!("Advanced context generation is not yet available (including dry-run). No output was written.");
-            1
+        Ok(Invocation::Generate(settings)) => {
+            use crate::context_selection::Error;
+            match crate::context_selection::resolve(&settings, &Default::default()) {
+                Ok(_) => {
+                    eprintln!("Advanced context generation is not yet available (including dry-run). No output was written.");
+                    1
+                }
+                Err(Error::Validation(error)) => {
+                    eprintln!("Invalid context selection: {error}");
+                    2
+                }
+                Err(Error::Operational(error)) => {
+                    eprintln!("Context selection failed: {error}");
+                    1
+                }
+            }
         }
         Err(error) => {
             eprintln!("Invalid context recipe: {error}");
@@ -875,7 +888,7 @@ pub(crate) fn run(args: ContextArgs) -> i32 {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::cli::{Cli, Command};
     use clap::{CommandFactory, Parser};
@@ -893,14 +906,14 @@ mod tests {
         *args
     }
 
-    fn resolved(flags: &[&str], launch: &Path) -> Box<ResolvedSettings> {
+    pub(crate) fn resolved(flags: &[&str], launch: &Path) -> Box<ResolvedSettings> {
         let Invocation::Generate(settings) = resolve(parse(flags), launch).unwrap() else {
             panic!("expected generation settings");
         };
         settings
     }
 
-    fn failure(flags: &[&str], launch: &Path) -> String {
+    pub(crate) fn failure(flags: &[&str], launch: &Path) -> String {
         match resolve(parse(flags), launch) {
             Err(error) => error,
             Ok(_) => panic!("expected validation failure"),

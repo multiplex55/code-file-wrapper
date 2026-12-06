@@ -248,13 +248,19 @@ fn same_path(left: &Path, right: &Path) -> bool {
     false
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct Artifacts {
     paths: Vec<PathBuf>,
     identities: Vec<Identity>,
 }
 
 impl Artifacts {
+    /// Exclude paths and pinned identities already resolved by the CLI. Do
+    /// not reopen inputs here and accidentally substitute newer identities.
+    pub(crate) fn snapshots(paths: Vec<PathBuf>, identities: Vec<Identity>) -> Self {
+        Self { paths, identities }
+    }
+
     pub(crate) fn load(paths: &[PathBuf], root: &Path, cancel: &Cancellation) -> io::Result<Self> {
         let mut result = Self::default();
         for path in paths {
@@ -320,6 +326,7 @@ type Hook<'a> = &'a dyn Fn(Operation, &Path);
 
 enum ControlError {
     Unavailable(io::Error),
+    Blocked,
     TooLarge,
     InvalidEncoding,
 }
@@ -334,9 +341,17 @@ impl ControlError {
     fn kind(&self) -> ErrorKind {
         match self {
             Self::Unavailable(error) => error.kind(),
+            Self::Blocked => ErrorKind::PermissionDenied,
             Self::TooLarge | Self::InvalidEncoding => ErrorKind::InvalidData,
         }
     }
+}
+
+#[derive(Debug)]
+enum WrapperProbe {
+    Ordinary,
+    Artifact,
+    Inconclusive,
 }
 
 struct Scan<'a> {
@@ -395,6 +410,9 @@ impl Scan<'_> {
     ) -> Result<String, ControlError> {
         self.cancel.check()?;
         let path = self.root.join(key.as_path());
+        if self.artifacts.excludes(&path) && self.request.policy.headless {
+            return Err(ControlError::Blocked);
+        }
         if unsafe_name(key.as_path()) || self.artifacts.excludes(&path) || protected(key.as_path())
         {
             return Err(invalid("unsafe catalog control file").into());
@@ -403,7 +421,13 @@ impl Scan<'_> {
         let file = self.chain.open_source(self.root, key)?;
         let before = inspect(&file)?;
         if self.artifacts.identities.contains(&before.identity) {
+            if self.request.policy.headless {
+                return Err(ControlError::Blocked);
+            }
             return Err(invalid("artifact alias").into());
+        }
+        if self.request.policy.headless && before.links != 1 {
+            return Err(invalid("hard-linked catalog control file").into());
         }
         (self.hook)(Operation::Read, &path);
         self.cancel.check()?;
@@ -426,10 +450,10 @@ impl Scan<'_> {
         key: &RelativeKey,
         parent: &DirectoryChain,
         size: u64,
-    ) -> io::Result<bool> {
-        if !(FOOTER.len() as u64..=WRAPPER_LIMIT).contains(&size) {
+    ) -> io::Result<WrapperProbe> {
+        if size < FOOTER.len() as u64 || (size > WRAPPER_LIMIT && !self.request.policy.headless) {
             parent.check()?;
-            return Ok(false);
+            return Ok(WrapperProbe::Ordinary);
         }
         let before = inspect(file)?;
         self.cancel.check()?;
@@ -443,18 +467,26 @@ impl Scan<'_> {
             let mut head = [0; 2];
             file.read_exact(&mut head)?;
             if !(head[0] == b'<' && head[1] != b'!' && head[1] != b'?') && head != *b"* " {
-                return Ok(false);
+                return Ok(WrapperProbe::Ordinary);
             }
-            let tail = size.min(TAIL_LIMIT);
-            file.seek(SeekFrom::Start(size - tail))?;
-            check()?;
+            if size > WRAPPER_LIMIT {
+                // A possible header proves neither an artifact nor ordinary
+                // source. A missing footer in the tail is also inconclusive:
+                // arbitrary-length legacy instructions can follow the footer.
+                return Ok(WrapperProbe::Inconclusive);
+            }
             let mut bytes = Vec::new();
-            (&mut file).take(tail).read_to_end(&mut bytes)?;
-            if !bytes
-                .windows(FOOTER.len())
-                .any(|window| window == FOOTER.as_bytes())
-            {
-                return Ok(false);
+            if !self.request.policy.headless {
+                let tail = size.min(TAIL_LIMIT);
+                file.seek(SeekFrom::Start(size - tail))?;
+                check()?;
+                (&mut file).take(tail).read_to_end(&mut bytes)?;
+                if !bytes
+                    .windows(FOOTER.len())
+                    .any(|window| window == FOOTER.as_bytes())
+                {
+                    return Ok(WrapperProbe::Ordinary);
+                }
             }
             file.rewind()?;
             check()?;
@@ -465,7 +497,11 @@ impl Scan<'_> {
             if bytes.len() as u64 != size {
                 return Err(invalid("artifact candidate changed size"));
             }
-            Ok(verified_wrapper(&bytes))
+            Ok(if verified_wrapper(&bytes) {
+                WrapperProbe::Artifact
+            } else {
+                WrapperProbe::Ordinary
+            })
         })();
         self.cancel.check()?;
         if before != inspect(file)? {
@@ -558,6 +594,16 @@ impl Scan<'_> {
                         self.git.push(compiled);
                         scoped = true;
                     }
+                }
+                Err(ControlError::Blocked) => {
+                    // No trusted ignore rules for this scope. Do not disclose
+                    // its children, even if a later caller accepts a partial scan.
+                    self.counts.unreadable += 1;
+                    return self.diagnostic(
+                        Some(key),
+                        "Git ignore rules blocked by artifact or auxiliary input exclusion",
+                        ErrorKind::PermissionDenied,
+                    );
                 }
                 Err(error) if error.kind() == ErrorKind::NotFound => {}
                 Err(error) => self.diagnostic(Some(key), "read Git ignore rules", error.kind())?,
@@ -653,7 +699,16 @@ impl Scan<'_> {
             let directory = entry.kind == EntryKind::Directory;
             if entry.kind == EntryKind::Other {
                 entry.reason = Reason::Safety("link, reparse point or special object");
-            } else if unsafe_name(relative) || (directory && depth >= MAX_DEPTH) {
+            } else if self.request.policy.headless && relative.to_str().is_none() {
+                entry.reason = Reason::Safety("non-UTF-8 path");
+                self.diagnostic(
+                    Some(entry.key.clone()),
+                    "validate UTF-8 path",
+                    ErrorKind::InvalidData,
+                )?;
+            } else if unsafe_name(relative)
+                || (!self.request.policy.headless && directory && depth >= MAX_DEPTH)
+            {
                 if directory && depth >= MAX_DEPTH {
                     self.diagnostic(
                         Some(entry.key.clone()),
@@ -680,9 +735,15 @@ impl Scan<'_> {
                         Ok(()) => {}
                         Err(error) => {
                             self.cancel.check()?;
-                            self.unreadable(&mut entry, "inspect file", error.kind())?;
+                            if admit || !self.request.policy.headless {
+                                self.unreadable(&mut entry, "inspect file", error.kind())?;
+                            }
                         }
                     }
+                } else if admit && directory && !self.request.policy.recursive {
+                    entry.reason = Reason::NonRecursive;
+                } else if admit && directory && depth >= MAX_DEPTH {
+                    self.unreadable(&mut entry, "directory depth limit", ErrorKind::InvalidData)?;
                 } else if admit && directory {
                     match (|| {
                         parent.check()?;
@@ -740,15 +801,29 @@ impl Scan<'_> {
     ) -> io::Result<()> {
         parent.check()?;
         let file = self.chain.open_source(self.root, &entry.key)?;
-        let identity = inspect(&file)?.identity;
-        entry.identity = Some(identity);
-        if self.artifacts.identities.contains(&identity)
-            || (admit
-                && !protected(entry.key.as_path())
-                && self.wrapper(&file, &entry.key, parent, entry.bytes.unwrap_or(0))?)
-        {
+        let stamp = inspect(&file)?;
+        entry.identity = Some(stamp.identity);
+        if self.artifacts.identities.contains(&stamp.identity) {
             entry.reason = Reason::Artifact;
+        } else if admit && self.request.policy.headless && stamp.links != 1 {
+            entry.reason = Reason::Safety("hard-linked source may alias a protected path");
         } else if admit {
+            if !protected(entry.key.as_path()) {
+                match self.wrapper(&file, &entry.key, parent, entry.bytes.unwrap_or(0))? {
+                    WrapperProbe::Ordinary => {}
+                    WrapperProbe::Artifact => {
+                        entry.reason = Reason::Artifact;
+                        return Ok(());
+                    }
+                    WrapperProbe::Inconclusive => {
+                        return self.unreadable(
+                            entry,
+                            "classify possible wrapper within catalog probe limit",
+                            ErrorKind::FileTooLarge,
+                        );
+                    }
+                }
+            }
             entry.state = EntryState::Admitted;
             self.counts.admitted_files += 1;
             let name = entry.key.as_path().file_name().expect("nonempty file key");
@@ -770,7 +845,9 @@ impl Scan<'_> {
                         match error {
                             ControlError::TooLarge => ManifestObservation::TooLarge,
                             ControlError::InvalidEncoding => ManifestObservation::InvalidEncoding,
-                            ControlError::Unavailable(_) => ManifestObservation::Unavailable,
+                            ControlError::Unavailable(_) | ControlError::Blocked => {
+                                ManifestObservation::Unavailable
+                            }
                         }
                     }
                 }
@@ -788,6 +865,27 @@ pub(crate) fn scan(
     cancel: &Cancellation,
     emit: &mut dyn FnMut(ScanUpdate) -> bool,
     hook: Hook<'_>,
+) -> ScanUpdate {
+    scan_inner(request, cancel, emit, hook, None)
+}
+
+pub(crate) fn scan_headless(
+    request: &ScanRequest,
+    cancel: &Cancellation,
+    emit: &mut dyn FnMut(ScanUpdate) -> bool,
+    hook: Hook<'_>,
+    artifacts: Artifacts,
+    excludes: Gitignore,
+) -> ScanUpdate {
+    scan_inner(request, cancel, emit, hook, Some((artifacts, excludes)))
+}
+
+fn scan_inner(
+    request: &ScanRequest,
+    cancel: &Cancellation,
+    emit: &mut dyn FnMut(ScanUpdate) -> bool,
+    hook: Hook<'_>,
+    headless: Option<(Artifacts, Gitignore)>,
 ) -> ScanUpdate {
     let empty = |outcome| ScanUpdate::Finished {
         outcome,
@@ -819,7 +917,26 @@ pub(crate) fn scan(
     if !emit(ScanUpdate::Validated(root.clone())) {
         return empty(Outcome::Cancelled);
     }
-    let artifacts = Artifacts::load(&request.artifacts, &root.path, cancel);
+    let (artifacts, user, errors) = match headless {
+        Some((artifacts, excludes)) => (Ok(artifacts), Some(excludes), 0),
+        None => {
+            let (user, errors) = matcher(
+                &root.path,
+                None,
+                request
+                    .policy
+                    .patterns
+                    .iter()
+                    .take(1024)
+                    .map(String::as_str),
+            );
+            (
+                Artifacts::load(&request.artifacts, &root.path, cancel),
+                user,
+                errors,
+            )
+        }
+    };
     if cancel.check().is_err() {
         return empty(Outcome::Cancelled);
     }
@@ -850,16 +967,6 @@ pub(crate) fn scan(
             };
         }
     };
-    let (user, errors) = matcher(
-        &root.path,
-        None,
-        request
-            .policy
-            .patterns
-            .iter()
-            .take(1024)
-            .map(String::as_str),
-    );
     let mut scan = Scan {
         root: &root.path,
         chain: &chain,

@@ -3015,6 +3015,7 @@ fn reason_label(reason: &Reason) -> String {
         Reason::Smart(reason) => format!("Smart exclusion: {reason}"),
         Reason::Ordinary => "No exclusion rule".into(),
         Reason::Unreadable => "Entry could not be read".into(),
+        Reason::NonRecursive => "Outside root-only scan scope".into(),
     }
 }
 

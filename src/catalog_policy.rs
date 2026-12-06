@@ -8,6 +8,9 @@ use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone)]
 pub(crate) struct CatalogPolicy {
+    pub recursive: bool,
+    /// The headless adapter has no protected-file confirmation UI.
+    pub headless: bool,
     pub smart: bool,
     pub gitignore: bool,
     pub patterns: Vec<String>,
@@ -18,6 +21,8 @@ pub(crate) struct CatalogPolicy {
 impl Default for CatalogPolicy {
     fn default() -> Self {
         Self {
+            recursive: true,
+            headless: false,
             smart: true,
             gitignore: true,
             patterns: Vec::new(),
@@ -32,6 +37,7 @@ pub(crate) enum Reason {
     Safety(&'static str),
     Artifact,
     Protected,
+    NonRecursive,
     Exact,
     UserPattern {
         pattern: String,
@@ -92,6 +98,40 @@ pub(crate) fn matcher<'a>(
     }
 }
 
+/// Slash-separated root-relative globs. A trailing slash matches directories
+/// only. A bare name matches at the root; use `**/name` for any depth.
+pub(crate) fn headless_matcher<'a>(
+    root: &Path,
+    patterns: impl IntoIterator<Item = &'a str>,
+) -> Result<Gitignore, String> {
+    let mut builder = GitignoreBuilder::new(root);
+    builder.allow_unclosed_class(false);
+    for (index, pattern) in patterns.into_iter().enumerate() {
+        if index >= 1024 {
+            return Err("too many glob rules (maximum 1024)".into());
+        }
+        if pattern.len() > 4096
+            || pattern.starts_with('!')
+            || pattern.ends_with(char::is_whitespace)
+            || pattern.contains(['\\', '\n', '\r', '\0'])
+            || pattern
+                .strip_suffix('/')
+                .unwrap_or(pattern)
+                .split('/')
+                .any(|part| matches!(part, "" | "." | ".."))
+            || RelativeKey::new(Path::new(pattern)).is_err()
+        {
+            return Err(format!(
+                "invalid root-relative glob {pattern:?}; use '/' separators"
+            ));
+        }
+        builder
+            .add_line(None, &format!("/{pattern}"))
+            .map_err(|e| e.to_string())?;
+    }
+    builder.build().map_err(|e| e.to_string())
+}
+
 #[derive(Clone, Copy, Default)]
 pub(crate) struct Evidence {
     pub cargo: bool,
@@ -113,6 +153,9 @@ impl CatalogPolicy {
         evidence: Evidence,
     ) -> (bool, Reason) {
         let choice = self.choices.get(key);
+        if self.headless && protected(key.as_path()) {
+            return (false, Reason::Protected);
+        }
         if !directory
             && protected(key.as_path())
             && !(self.acknowledged.contains(key) && choice == Some(&SelectionOverride::Include))
