@@ -1,0 +1,4 @@
+* The above is the current state of my project.
+* Each node above is an XML-wrapped code snippet using relative Windows-style file path tags.
+* Provide context above and below code changes to be explicit on where any change should occur.
+* Under text under [Additional Commands] should be read very carefully and followed absolutely

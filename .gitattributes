@@ -1,1 +1,3 @@
 tests/fixtures/ai-context-v2.txt text eol=lf
+tests/fixtures/legacy-cli-output-v1.txt text eol=lf whitespace=-blank-at-eof
+tests/fixtures/legacy-footer-v1.txt text eol=lf

@@ -885,6 +885,14 @@ mod tests {
                 },
             );
             assert_eq!(code, if partial { 3 } else { 4 });
+            assert_eq!(
+                report.status,
+                if partial {
+                    "partial"
+                } else {
+                    "secondary_failed"
+                }
+            );
             assert!(report.published);
             assert_eq!(report.complete, !partial);
             assert_eq!(ran, ["copy", "open", "reveal"]);

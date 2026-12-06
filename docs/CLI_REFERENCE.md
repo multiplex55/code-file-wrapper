@@ -345,6 +345,12 @@ CMD-specific care:
   implications. The templates quote path arguments and use `^` only as a
   final line-continuation character; do not splice arbitrary data into their
   command lines. Put instruction text in UTF-8 files and configure it by path.
+- In the tested native CMD invocation
+  `cmd.exe /d /v:off /c call "<absolute .bat path>"`, a literal `^` in the
+  batch file's parent directory produced `The system cannot find the path
+  specified`, despite quoting. Use a caret-free directory for the copied
+  recipes when launching them this way. This note is limited to that tested
+  invocation.
 - The CMD command-line limit is 8,191 characters. Keep the command short;
   prefer `--config` rather than building a long continued command.
 - A caret (`^`) continuation must be the last character on the line; do not
