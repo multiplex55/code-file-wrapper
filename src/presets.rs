@@ -14,7 +14,8 @@
 //!
 //! # File Behavior
 //! - Presets are saved as JSON in a file called `presets.json`.
-//! - If the file is missing or corrupted, a default set is created and stored automatically.
+//! - If the file is missing, legacy defaults are returned; invalid stores are not overwritten.
+//! - The GUI reports load/save failures and disables saving after a failed load.
 //!
 //! # Format
 //! Each preset is stored as:
@@ -25,8 +26,11 @@
 //! # Notes
 //! - Preset names are not required to be unique, but duplicates may confuse the UI.
 //! - Presets can be managed entirely through the GUI (added, deleted, renamed).
-use std::fs;
-use std::path::Path;
+use std::{
+    fs,
+    io::{self, Error, ErrorKind, Write},
+    path::Path,
+};
 
 use serde::{Deserialize, Serialize};
 
@@ -63,6 +67,12 @@ const PRESET_FILE: &str = "presets.json";
 pub struct PresetCommand {
     pub name: String,
     pub text: String,
+}
+
+pub(crate) struct PresetLoad {
+    pub presets: Vec<PresetCommand>,
+    pub can_save: bool,
+    pub issue: Option<String>,
 }
 
 /// Loads preset command definitions from `presets.json` or creates and returns a default set if the file is missing.
@@ -145,9 +155,52 @@ any sort of flowcharts, sequence diagrams, or other things that would look reall
 
         // Save them immediately
         if write_defaults {
-            save_presets(&default_presets);
+            let _ = save_presets(&default_presets);
         }
         default_presets
+    }
+}
+
+pub(crate) fn load_presets_for_gui() -> PresetLoad {
+    load_presets_for_gui_at(Path::new(PRESET_FILE))
+}
+
+fn load_presets_for_gui_at(path: &Path) -> PresetLoad {
+    match fs::read_to_string(path) {
+        Ok(data) => match serde_json::from_str(&data) {
+            Ok(presets) => PresetLoad {
+                presets,
+                can_save: true,
+                issue: None,
+            },
+            Err(error) => PresetLoad {
+                presets: Vec::new(),
+                can_save: false,
+                issue: Some(format!(
+                    "Could not load {}: {error}. The original file is preserved; repair it before saving.",
+                    path.display()
+                )),
+            },
+        },
+        Err(error) if error.kind() == ErrorKind::NotFound => PresetLoad {
+            // The actual GUI uses the default working-directory store, so keep
+            // its legacy built-ins. An isolated missing test path is empty.
+            presets: if path == Path::new(PRESET_FILE) {
+                load_presets(false)
+            } else {
+                Vec::new()
+            },
+            can_save: true,
+            issue: None,
+        },
+        Err(error) => PresetLoad {
+            presets: Vec::new(),
+            can_save: false,
+            issue: Some(format!(
+                "Could not load {}: {error}. The original file is preserved; repair it before saving.",
+                path.display()
+            )),
+        },
     }
 }
 
@@ -161,12 +214,12 @@ any sort of flowcharts, sequence diagrams, or other things that would look reall
 ///
 /// # Behavior
 /// - Serializes the provided `presets` list into pretty-formatted JSON using `serde_json`.
-/// - Writes the result to a file named `presets.json`, overwriting any existing contents.
-/// - If serialization fails, an empty string is written (as a fallback, silently).
+/// - Publishes through a temporary sibling file, preserving the previous store on failure.
+/// - Returns serialization and I/O errors to the caller.
 ///
 /// # Panics
 /// - This function does not explicitly panic.
-/// - Failures during serialization or writing are silently ignored (errors are not bubbled or logged).
+/// - A failed save leaves the previous file in place.
 ///
 /// # File Format
 /// ```json
@@ -184,7 +237,7 @@ any sort of flowcharts, sequence diagrams, or other things that would look reall
 ///
 /// # Notes
 /// - The output file is UTF-8 encoded and human-readable.
-/// - No backup or deduplication is performed — this function **completely overwrites** the file.
+/// - No backup or deduplication is performed; a successful save replaces the file.
 /// - Used by the preset manager UI when saving changes or creating new presets.
 ///
 /// # Example
@@ -192,9 +245,84 @@ any sort of flowcharts, sequence diagrams, or other things that would look reall
 /// let presets = vec![
 ///     PresetCommand { name: "Test".into(), text: "echo Hello".into() }
 /// ];
-/// save_presets(&presets);
+/// save_presets(&presets).unwrap();
 /// ```
-pub fn save_presets(presets: &[PresetCommand]) {
-    let data = serde_json::to_string_pretty(presets).unwrap_or_default();
-    let _ = fs::write(PRESET_FILE, data);
+pub fn save_presets(presets: &[PresetCommand]) -> io::Result<()> {
+    save_presets_at(Path::new(PRESET_FILE), presets)
+}
+
+fn save_presets_at(path: &Path, presets: &[PresetCommand]) -> io::Result<()> {
+    let bytes = serde_json::to_vec_pretty(presets)?;
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if crate::file_ops::is_link(&metadata) || !metadata.is_file() => {
+            return Err(Error::new(
+                ErrorKind::InvalidInput,
+                "configuration target must be a regular, unlinked file",
+            ))
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    fs::create_dir_all(parent)?;
+    let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
+    temporary.write_all(&bytes)?;
+    temporary.as_file().sync_all()?;
+    temporary.persist(path).map_err(|error| error.error)?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{load_presets_for_gui_at, save_presets_at, PresetCommand};
+    use std::{fs, io};
+
+    #[test]
+    fn invalid_preset_store_is_not_overwritten_and_failed_save_preserves_target() -> io::Result<()>
+    {
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("presets.json");
+        let invalid = b"invalid preset data";
+        fs::write(&path, invalid)?;
+
+        let loaded = load_presets_for_gui_at(&path);
+        assert!(!loaded.can_save);
+        assert!(loaded.issue.is_some());
+        assert_eq!(fs::read(&path)?, invalid);
+
+        let target_directory = temp.path().join("target-directory");
+        fs::create_dir(&target_directory)?;
+        fs::write(target_directory.join("sentinel"), "untouched")?;
+        assert!(save_presets_at(&target_directory, &loaded.presets).is_err());
+        assert_eq!(
+            fs::read_to_string(target_directory.join("sentinel"))?,
+            "untouched"
+        );
+        assert_eq!(fs::read(&path)?, invalid);
+        Ok(())
+    }
+
+    #[test]
+    fn missing_preset_store_is_saveable_and_roundtrips_literal_text() -> io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("presets.json");
+        let loaded = load_presets_for_gui_at(&path);
+        assert!(loaded.can_save);
+        save_presets_at(&path, &loaded.presets)?;
+
+        let literal = vec![PresetCommand {
+            name: "Literal".into(),
+            text: "{{KEEP_LITERAL}} and 'text'".into(),
+        }];
+        save_presets_at(&path, &literal)?;
+        let reloaded = load_presets_for_gui_at(&path);
+        assert!(reloaded.can_save);
+        assert_eq!(reloaded.presets.len(), 1);
+        assert_eq!(reloaded.presets[0].text, "{{KEEP_LITERAL}} and 'text'");
+        Ok(())
+    }
 }

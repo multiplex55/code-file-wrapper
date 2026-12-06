@@ -13,6 +13,7 @@ mod generation;
 mod gui;
 mod preferences;
 mod presets;
+mod preview_job;
 mod profiles;
 mod publication;
 mod tree;
@@ -161,6 +162,7 @@ fn run_gui_flow() {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size(prefs.size)
+            .with_clamp_size_to_monitor_size(true)
             .with_min_inner_size([540., 420.]),
         ..Default::default()
     };

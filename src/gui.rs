@@ -1,19 +1,25 @@
 //! Owned egui application; project actions and export actions are independent.
 use crate::{
     app_controller::{parse_path, Controller, SelectionSource},
-    app_job::ExportStage,
-    catalog::{Entry, EntryKind, EntryState},
+    app_job::{ExportStage, Job},
+    catalog::{Entry, EntryKind, EntryState, ResolvedRoot},
     catalog_policy::Reason,
-    context::{Progress, RelativeKey, SecondaryStatus},
+    context::{Cancellation, Progress, RelativeKey, SecondaryStatus},
     detection::DetectionReport,
-    filetypes::{load_filetypes, save_filetypes, FileTypeGroup},
+    filetypes::{load_filetypes_for_gui, save_filetypes, FileTypeGroup},
     preferences::{same_path, Preferences},
-    presets::{load_presets, save_presets, PresetCommand},
+    presets::{load_presets_for_gui, save_presets, PresetCommand},
+    preview_job::{HighlightKind, PreviewLoadStatus, PreviewState},
+    publication::{inspect, DirectoryChain},
     tree::{FileTree, SelectionCounts, TriState, VisibleRow, ROW_HEIGHT},
 };
 use eframe::egui;
 use rfd::FileDialog;
-use std::{io, path::PathBuf, sync::Arc};
+use std::{
+    io,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 pub(crate) struct ContextApp {
     model: Controller,
@@ -32,7 +38,40 @@ pub(crate) struct ContextApp {
     group: Option<GroupId>,
     manage_presets: bool,
     manage_groups: bool,
-    compact_settings: bool,
+    compact_tab: CompactTab,
+    preview: PreviewState,
+    group_can_save: bool,
+    group_save_status: Option<String>,
+    preset_can_save: bool,
+    preset_save_status: Option<String>,
+    search_request: Option<PendingSearchRequest>,
+    search_notice: Option<String>,
+    context_feedback: Option<String>,
+    context_action_revision: u64,
+    editor_executable: Option<PathBuf>,
+    editor_status: Option<String>,
+    context_launch: Option<ContextLaunchJob>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum CompactTab {
+    #[default]
+    Files,
+    Preview,
+    Settings,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SearchScopeRequest {
+    Project,
+    Directory(RelativeKey),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PendingSearchRequest {
+    project_epoch: u64,
+    scope: SearchScopeRequest,
+    advanced: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -50,6 +89,13 @@ struct TreeWidgetFocus {
     key: RelativeKey,
     project_epoch: u64,
     rect: egui::Rect,
+}
+
+struct ContextLaunchJob {
+    project_epoch: u64,
+    action_revision: u64,
+    description: String,
+    work: Job<io::Result<()>>,
 }
 
 impl GroupEditor {
@@ -91,11 +137,14 @@ impl ContextApp {
         settings_error: Option<String>,
     ) -> io::Result<Self> {
         let ctx = ctx.clone();
-        let groups = load_filetypes(false)
+        let group_load = load_filetypes_for_gui();
+        let groups = group_load
+            .groups
             .into_iter()
             .enumerate()
             .map(|(i, group)| GroupEditor::new(GroupId(i as u64 + 1), group))
             .collect::<Vec<_>>();
+        let preset_load = load_presets_for_gui();
         let next_group_id = groups.len() as u64 + 1;
         Ok(Self {
             model: Controller::new(cwd, prefs, Arc::new(move || ctx.request_repaint()))?,
@@ -107,14 +156,26 @@ impl ContextApp {
             submitted_text: None,
             destination: "tags_output.txt".into(),
             commands: String::new(),
-            presets: load_presets(false),
+            presets: preset_load.presets,
             preset: None,
             groups,
             next_group_id,
             group: None,
             manage_presets: false,
             manage_groups: false,
-            compact_settings: false,
+            compact_tab: CompactTab::Files,
+            preview: PreviewState::default(),
+            group_can_save: group_load.can_save,
+            group_save_status: group_load.issue,
+            preset_can_save: preset_load.can_save,
+            preset_save_status: preset_load.issue,
+            search_request: None,
+            search_notice: None,
+            context_feedback: None,
+            context_action_revision: 0,
+            editor_executable: None,
+            editor_status: None,
+            context_launch: None,
         })
     }
 
@@ -139,6 +200,30 @@ impl ContextApp {
         {
             self.path = path.display().to_string();
             self.load(path);
+        }
+    }
+
+    fn browse_editor(&mut self) {
+        let dialog = FileDialog::new().set_title("Choose a trusted editor executable");
+        #[cfg(windows)]
+        let dialog = dialog.add_filter("Windows executable", &["exe"]);
+        if let Some(path) = dialog.pick_file() {
+            match crate::utils::validate_editor_executable(&path) {
+                Ok(path) => {
+                    self.editor_executable = Some(path.clone());
+                    self.editor_status = Some(format!(
+                        "Trusted editor selected for this session: {}",
+                        path.display()
+                    ));
+                }
+                Err(error) => {
+                    self.editor_status = Some(if self.editor_executable.is_some() {
+                        format!("Editor selection rejected; previous selection retained: {error}")
+                    } else {
+                        format!("Editor not configured: {error}")
+                    });
+                }
+            }
         }
     }
 
@@ -206,6 +291,14 @@ impl ContextApp {
         }
         if let Some(error) = &self.model.input_error {
             ui.colored_label(ui.visuals().error_fg_color, error);
+        }
+        if let Some(notice) = self.search_notice.clone() {
+            ui.horizontal_wrapped(|ui| {
+                ui.colored_label(ui.visuals().warn_fg_color, &notice);
+                if ui.small_button("Dismiss").clicked() {
+                    self.search_notice = None;
+                }
+            });
         }
         ui.horizontal_wrapped(|ui| {
             if self.model.is_scanning() {
@@ -299,6 +392,11 @@ impl ContextApp {
             {
                 action = Some(true);
             }
+            ui.add_enabled(
+                false,
+                egui::Button::new("Package preview (available in M5)"),
+            )
+            .on_hover_text("The source preview is available now; assembled output preview is a later milestone.");
             if ready
                 && shortcuts
                 && ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::Enter))
@@ -338,6 +436,9 @@ impl ContextApp {
         }
         if !self.model.export_status.is_empty() {
             ui.label(&self.model.export_status);
+        }
+        if let Some(feedback) = &self.context_feedback {
+            ui.label(feedback);
         }
         if let Some(saved) = &self.model.saved {
             let result = &saved.summary;
@@ -389,42 +490,76 @@ impl ContextApp {
         }
 
         ui.separator();
-        ui.heading("AI instructions");
-        let before = self.preset;
-        egui::ComboBox::from_label("Preset")
-            .selected_text(
-                self.preset
-                    .and_then(|i| self.presets.get(i))
-                    .map_or("None", |p| p.name.as_str()),
-            )
-            .show_ui(ui, |ui| {
-                ui.selectable_value(&mut self.preset, None, "None");
-                for (i, preset) in self.presets.iter().enumerate() {
-                    ui.selectable_value(&mut self.preset, Some(i), &preset.name);
+        ui.heading("Source editor");
+        ui.label(
+            "Choose a trusted executable explicitly; it is stored for this session only. No project, PATH, CWD, or OS file-association default is inferred.",
+        );
+        if let Some(editor) = self.editor_executable.clone() {
+            ui.label(editor.display().to_string());
+            ui.horizontal_wrapped(|ui| {
+                if ui.button("Change editor…").clicked() {
+                    self.browse_editor();
+                }
+                if ui.button("Clear editor").clicked() {
+                    self.editor_executable = None;
+                    self.editor_status =
+                        Some("No editor configured; file editor actions are disabled.".into());
                 }
             });
-        if before != self.preset {
-            self.model.changed();
+        } else if ui.button("Choose trusted editor…").clicked() {
+            self.browse_editor();
         }
-        if ui.small_button("Manage presets…").clicked() {
-            self.manage_presets = true;
+        if let Some(status) = &self.editor_status {
+            if status.starts_with("Editor not configured")
+                || status.starts_with("Editor selection rejected")
+                || status.starts_with("No editor configured")
+            {
+                ui.colored_label(ui.visuals().error_fg_color, status);
+            } else {
+                ui.label(status);
+            }
         }
-        if let Some(preset) = self.preset.and_then(|i| self.presets.get(i)) {
-            ui.collapsing("Preset text", |ui| {
-                ui.label(&preset.text);
+
+        ui.separator();
+        egui::CollapsingHeader::new("AI instructions")
+            .default_open(true)
+            .show(ui, |ui| {
+                let before = self.preset;
+                egui::ComboBox::from_label("Preset")
+                    .selected_text(
+                        self.preset
+                            .and_then(|i| self.presets.get(i))
+                            .map_or("None", |p| p.name.as_str()),
+                    )
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut self.preset, None, "None");
+                        for (i, preset) in self.presets.iter().enumerate() {
+                            ui.selectable_value(&mut self.preset, Some(i), &preset.name);
+                        }
+                    });
+                if before != self.preset {
+                    self.model.changed();
+                }
+                if ui.small_button("Manage presets…").clicked() {
+                    self.manage_presets = true;
+                }
+                if let Some(preset) = self.preset.and_then(|i| self.presets.get(i)) {
+                    ui.collapsing("Preset text", |ui| {
+                        ui.label(&preset.text);
+                    });
+                }
+                ui.label("Additional instructions");
+                if ui
+                    .add(
+                        egui::TextEdit::multiline(&mut self.commands)
+                            .desired_width(f32::INFINITY)
+                            .desired_rows(6),
+                    )
+                    .changed()
+                {
+                    self.model.changed();
+                }
             });
-        }
-        ui.label("Additional instructions");
-        if ui
-            .add(
-                egui::TextEdit::multiline(&mut self.commands)
-                    .desired_width(f32::INFINITY)
-                    .desired_rows(6),
-            )
-            .changed()
-        {
-            self.model.changed();
-        }
     }
 
     fn update_group(&mut self) {
@@ -435,9 +570,262 @@ impl ContextApp {
         );
     }
 
+    fn sync_preview_target(&mut self, ctx: &egui::Context) {
+        let root = self.model.root.clone();
+        let focused_key = self.tree.focused().cloned();
+        let target_key = focused_key
+            .clone()
+            .or_else(|| self.preview.selected_key.clone());
+        let entry = target_key
+            .as_ref()
+            .and_then(|key| self.tree.entry(key))
+            .cloned();
+        let wake_ctx = ctx.clone();
+        self.preview.sync(
+            root.as_ref(),
+            self.model.project_epoch(),
+            self.model.catalog_epoch(),
+            focused_key,
+            entry.as_ref(),
+            self.model.is_scanning(),
+            Arc::new(move || wake_ctx.request_repaint()),
+        );
+        self.preview.poll();
+    }
+
+    fn open_preview_at(&mut self, key: RelativeKey, line: Option<usize>, ctx: &egui::Context) {
+        if self.tree.entry(&key).is_none() {
+            self.set_context_feedback(format!(
+                "Cannot preview {} because it is not in the current catalog.",
+                key.as_path().display()
+            ));
+            return;
+        }
+        self.tree.set_focused(Some(key.clone()));
+        if let Some(line) = line {
+            self.preview.request_line_jump(key, line);
+        }
+        self.compact_tab = CompactTab::Preview;
+        if !compact_layout(ctx.screen_rect().width()) {
+            ctx.memory_mut(|memory| {
+                memory.request_focus(tree_anchor_id(self.model.project_epoch()))
+            });
+        }
+    }
+
+    fn request_search(&mut self, advanced: bool) {
+        let project_epoch = self.model.project_epoch();
+        let scope = self
+            .search_request
+            .as_ref()
+            .filter(|request| request.project_epoch == project_epoch)
+            .map(|request| request.scope.clone())
+            .unwrap_or(SearchScopeRequest::Project);
+        self.search_request = Some(PendingSearchRequest {
+            project_epoch,
+            scope,
+            advanced,
+        });
+        self.search_notice = Some(if advanced {
+            "Advanced repository search is not available yet; no search was run.".into()
+        } else {
+            "Repository search is not available yet; Filter tree only changes visible rows.".into()
+        });
+    }
+
+    fn set_search_scope(&mut self, directory: RelativeKey) {
+        self.search_request = Some(PendingSearchRequest {
+            project_epoch: self.model.project_epoch(),
+            scope: SearchScopeRequest::Directory(directory.clone()),
+            advanced: false,
+        });
+        self.search_notice = Some(format!(
+            "M4 directory scope set to {}; no search was run.",
+            directory.as_path().display()
+        ));
+    }
+
+    fn set_context_feedback(&mut self, message: impl Into<String>) {
+        self.context_action_revision = self.context_action_revision.saturating_add(1);
+        self.context_feedback = Some(message.into());
+    }
+
+    fn open_context_editor(&mut self, key: &RelativeKey, ctx: &egui::Context) {
+        if self.context_launch.is_some() {
+            return;
+        }
+        let Some(editor) = self.editor_executable.clone() else {
+            self.set_context_feedback(
+                "No trusted editor is configured; choose one in Context settings first.",
+            );
+            return;
+        };
+        let Some(root) = self.model.root.clone() else {
+            self.set_context_feedback("No active project is available for editor launch.");
+            return;
+        };
+        let Some(entry) = self.tree.entry(key).cloned() else {
+            self.set_context_feedback(format!(
+                "Cannot open {} because it is no longer in the catalog.",
+                key.as_path().display()
+            ));
+            return;
+        };
+        if entry.kind != EntryKind::File || entry.state != EntryState::Admitted {
+            self.set_context_feedback(format!(
+                "Cannot open {} because it is not an eligible source file.",
+                key.as_path().display()
+            ));
+            return;
+        }
+
+        let description = format!("configured editor for {}", key.as_path().display());
+        let worker_editor = editor;
+        let worker_entry = entry;
+        let worker_root = root;
+        let wake_ctx = ctx.clone();
+        let project_epoch = self.model.project_epoch();
+        match Job::start(
+            Arc::new(move || wake_ctx.request_repaint()),
+            move |cancel| dispatch_editor(&worker_root, &worker_entry, &worker_editor, cancel),
+        ) {
+            Ok(work) => {
+                self.set_context_feedback(format!("Launching {description}…"));
+                self.context_launch = Some(ContextLaunchJob {
+                    project_epoch,
+                    action_revision: self.context_action_revision,
+                    description,
+                    work,
+                });
+            }
+            Err(error) => self.set_context_feedback(format!(
+                "Could not start the configured editor for {}: {error}",
+                key.as_path().display()
+            )),
+        }
+    }
+
+    fn open_context_folder(&mut self, key: &RelativeKey, is_directory: bool, ctx: &egui::Context) {
+        if self.context_launch.is_some() {
+            return;
+        }
+        let Some(root) = self.model.root.clone() else {
+            self.set_context_feedback("No active project is available for folder launch.");
+            return;
+        };
+        let path = context_folder_path(&root.path, key, is_directory);
+        let key = key.clone();
+        let wake_ctx = ctx.clone();
+        let project_epoch = self.model.project_epoch();
+        let description = format!("file manager for {}", path.display());
+        match Job::start(
+            Arc::new(move || wake_ctx.request_repaint()),
+            move |cancel| {
+                dispatch_context_folder(
+                    &root,
+                    &key,
+                    is_directory,
+                    cancel,
+                    crate::utils::open_folder_with_default,
+                )
+            },
+        ) {
+            Ok(work) => {
+                self.set_context_feedback(format!("Launching {description}…"));
+                self.context_launch = Some(ContextLaunchJob {
+                    project_epoch,
+                    action_revision: self.context_action_revision,
+                    description,
+                    work,
+                });
+            }
+            Err(error) => {
+                self.set_context_feedback(format!(
+                    "Could not start the file manager for {}: {error}",
+                    path.display()
+                ));
+            }
+        }
+    }
+
+    fn poll_context_launch(&mut self) {
+        let result = self.context_launch.as_ref().and_then(|job| job.work.poll());
+        let Some(result) = result else {
+            return;
+        };
+        let Some(job) = self.context_launch.take() else {
+            return;
+        };
+        if job.action_revision != self.context_action_revision {
+            return;
+        }
+        if job.project_epoch != self.model.project_epoch() {
+            self.context_feedback = None;
+            self.context_action_revision = self.context_action_revision.saturating_add(1);
+            return;
+        }
+        self.set_context_feedback(match result.and_then(|result| result) {
+            Ok(()) => format!("Launch accepted: {}.", job.description),
+            Err(error) => format!("Could not launch {}: {error}", job.description),
+        });
+    }
+
+    fn copy_context_path(&mut self, key: &RelativeKey, absolute: bool) {
+        let path = if absolute {
+            self.model
+                .root
+                .as_ref()
+                .map(|root| root.path.join(key.as_path()))
+        } else {
+            Some(key.as_path().to_owned())
+        };
+        let label = if absolute { "absolute" } else { "relative" };
+        let result = path
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no active project"))
+            .and_then(|path| {
+                let text = path.to_str().ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "path cannot be represented as clipboard text",
+                    )
+                })?;
+                crate::utils::copy_text_to_clipboard(text)
+            });
+        self.set_context_feedback(match result {
+            Ok(()) => format!("Copied {label} path for {}.", key.as_path().display()),
+            Err(error) => format!("Could not copy {label} path: {error}"),
+        });
+    }
+
     fn files(&mut self, ui: &mut egui::Ui) {
         ui.heading("Project files");
-        ui.label("Check the files to include. Drop a folder to load it, or files to select them.");
+        ui.horizontal_wrapped(|ui| {
+            ui.strong("Repository search");
+            ui.label("Not available until M4; the tree filter below only changes visibility.");
+        });
+        if let Some(request) = self.search_request.clone() {
+            let scope = match request.scope {
+                SearchScopeRequest::Project => "entire eligible project".to_owned(),
+                SearchScopeRequest::Directory(key) => {
+                    format!("directory {}", key.as_path().display())
+                }
+            };
+            ui.horizontal_wrapped(|ui| {
+                ui.label(format!(
+                    "Pending M4 {} request · scope: {scope} · no search has run",
+                    if request.advanced {
+                        "advanced search"
+                    } else {
+                        "repository search"
+                    }
+                ));
+                if ui.small_button("Clear pending scope").clicked() {
+                    self.search_request = None;
+                    self.search_notice = None;
+                }
+            });
+        }
+        ui.label("Check files to include. Drop a folder to load it, or files to select them.");
         ui.horizontal(|ui| {
             let response = ui.add(
                 egui::TextEdit::singleline(&mut self.tree.filter_text)
@@ -471,6 +859,7 @@ impl ContextApp {
 
         self.sync_tree();
         self.tree_keyboard(ui.ctx());
+        self.sync_preview_target(ui.ctx());
         let totals = self.tree.totals();
         let complete = self.tree.is_complete();
         ui.horizontal_wrapped(|ui| {
@@ -513,6 +902,7 @@ impl ContextApp {
 
         let mut actions = Vec::new();
         let mut rendered_widgets = Vec::new();
+        let editor_configured = self.editor_executable.is_some();
         let rendered_range = {
             let visible = self.tree.visible_rows();
             let tree = &self.tree;
@@ -726,6 +1116,161 @@ impl ContextApp {
                                         project_epoch,
                                         &mut rendered_widgets,
                                     );
+                                    let has_catalog_entry = entry.is_some();
+                                    let file_entry = entry.is_some_and(|entry| {
+                                        entry.kind == EntryKind::File
+                                    });
+                                    let directory_entry = entry.is_some_and(|entry| {
+                                        entry.kind == EntryKind::Directory
+                                            && entry.state == EntryState::Admitted
+                                    });
+                                    response.context_menu(|menu| {
+                                        menu.label(row.key.as_path().display().to_string());
+                                        menu.separator();
+                                        let selectable = if row.directory {
+                                            selectable_folder
+                                        } else {
+                                            selectable_file
+                                        };
+                                        let selection_action = |actions: &mut Vec<TreeAction>,
+                                                                include: bool| {
+                                            actions.push(TreeAction::Focus(row.key.clone()));
+                                            if row.directory {
+                                                actions.push(TreeAction::FolderSelection {
+                                                    key: row.key.clone(),
+                                                    include,
+                                                });
+                                            } else {
+                                                actions.push(TreeAction::FileSelection {
+                                                    key: row.key.clone(),
+                                                    include,
+                                                });
+                                            }
+                                        };
+                                        if menu
+                                            .add_enabled(selectable, egui::Button::new("Include"))
+                                            .clicked()
+                                        {
+                                            selection_action(&mut actions, true);
+                                            menu.close_menu();
+                                        }
+                                        if menu
+                                            .add_enabled(selectable, egui::Button::new("Exclude"))
+                                            .clicked()
+                                        {
+                                            selection_action(&mut actions, false);
+                                            menu.close_menu();
+                                        }
+                                        if menu
+                                            .add_enabled(
+                                                selectable,
+                                                egui::Button::new("Include only this"),
+                                            )
+                                            .clicked()
+                                        {
+                                            actions.push(TreeAction::Focus(row.key.clone()));
+                                            actions.push(TreeAction::IncludeOnly(row.key.clone()));
+                                            menu.close_menu();
+                                        }
+                                        if menu
+                                            .add_enabled(
+                                                file_entry && selectable_file,
+                                                egui::Button::new("Preview"),
+                                            )
+                                            .clicked()
+                                        {
+                                            actions.push(TreeAction::Preview(row.key.clone()));
+                                            menu.close_menu();
+                                        }
+                                        if file_entry {
+                                            let editor_button = if editor_configured {
+                                                "Open in configured editor"
+                                            } else {
+                                                "Open in default editor (choose editor in Settings)"
+                                            };
+                                            if menu
+                                                .add_enabled(
+                                                    editor_configured && selectable_file,
+                                                    egui::Button::new(editor_button),
+                                                )
+                                                .on_hover_text(
+                                                    "Only an explicitly selected absolute executable is launched; no OS file association is used.",
+                                                )
+                                                .clicked()
+                                            {
+                                                actions.push(TreeAction::Focus(row.key.clone()));
+                                                actions.push(TreeAction::OpenEditor(row.key.clone()));
+                                                menu.close_menu();
+                                            }
+                                        }
+                                        if menu
+                                            .add_enabled(
+                                                has_catalog_entry
+                                                    && matches!(
+                                                        entry.map(|entry| entry.kind),
+                                                        Some(EntryKind::File | EntryKind::Directory)
+                                                    ),
+                                                egui::Button::new("Open containing folder"),
+                                            )
+                                            .clicked()
+                                        {
+                                            actions.push(TreeAction::Focus(row.key.clone()));
+                                            actions.push(TreeAction::OpenFolder {
+                                                key: row.key.clone(),
+                                                is_directory: row.directory,
+                                            });
+                                            menu.close_menu();
+                                        }
+                                        if menu.button("Copy relative path").clicked() {
+                                            actions.push(TreeAction::Focus(row.key.clone()));
+                                            actions.push(TreeAction::CopyPath {
+                                                key: row.key.clone(),
+                                                absolute: false,
+                                            });
+                                            menu.close_menu();
+                                        }
+                                        if menu.button("Copy absolute path").clicked() {
+                                            actions.push(TreeAction::Focus(row.key.clone()));
+                                            actions.push(TreeAction::CopyPath {
+                                                key: row.key.clone(),
+                                                absolute: true,
+                                            });
+                                            menu.close_menu();
+                                        }
+                                        menu.menu_button("Set detail", |menu| {
+                                            menu.label(
+                                                "Full source / Full detail remains the default.",
+                                            );
+                                            menu.label(
+                                                "Per-file detail controls are not available until M5.",
+                                            );
+                                            menu.add_enabled(
+                                                false,
+                                                egui::Button::new("Full source"),
+                                            );
+                                            menu.add_enabled(
+                                                false,
+                                                egui::Button::new("Path only"),
+                                            );
+                                        });
+                                        if row.directory {
+                                            if menu
+                                                .add_enabled(
+                                                    directory_entry,
+                                                    egui::Button::new(
+                                                        "Search within directory… (M4 scope only)",
+                                                    ),
+                                                )
+                                                .clicked()
+                                            {
+                                                actions.push(TreeAction::Focus(row.key.clone()));
+                                                actions.push(TreeAction::SearchScope(
+                                                    row.key.clone(),
+                                                ));
+                                                menu.close_menu();
+                                            }
+                                        }
+                                    });
                                     if tree.focused() == Some(&row.key) {
                                         row_ui.painter().rect_stroke(
                                             label.rect.shrink(1.0),
@@ -796,10 +1341,285 @@ impl ContextApp {
                 TreeAction::FolderSelection { key, include } => {
                     self.model.choose_folder(key, include)
                 }
+                TreeAction::IncludeOnly(key) => self.model.include_only(&key),
+                TreeAction::Preview(key) => self.open_preview_at(key, None, ui.ctx()),
+                TreeAction::OpenEditor(key) => self.open_context_editor(&key, ui.ctx()),
+                TreeAction::OpenFolder { key, is_directory } => {
+                    self.open_context_folder(&key, is_directory, ui.ctx())
+                }
+                TreeAction::CopyPath { key, absolute } => self.copy_context_path(&key, absolute),
+                TreeAction::SearchScope(key) => self.set_search_scope(key),
             }
         }
         self.reconcile_tree_focus(ui.ctx(), rendered_widgets);
         self.sync_tree();
+        self.sync_preview_target(ui.ctx());
+    }
+
+    fn preview(&mut self, ui: &mut egui::Ui) {
+        ui.heading("Source preview");
+        let Some(key) = self.preview.selected_key.clone() else {
+            ui.label("Select a file in the project tree to inspect its original source.");
+            return;
+        };
+        let Some(entry) = self.tree.entry(&key).cloned() else {
+            if let Some(issue) = &self.preview.issue {
+                ui.colored_label(ui.visuals().warn_fg_color, issue);
+            } else {
+                ui.label("This path is not present in the current catalog.");
+            }
+            return;
+        };
+
+        ui.heading(key.as_path().display().to_string());
+        if entry.kind == EntryKind::File {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(format!("Type: {}", file_type(&entry)));
+                ui.label(format!(
+                    "Known size: {}",
+                    entry.bytes.map_or_else(|| "unknown".into(), format_bytes)
+                ));
+                if entry.state == EntryState::Admitted {
+                    let mut included = self.model.selected(&key);
+                    if ui.checkbox(&mut included, "Include in output").changed() {
+                        self.model.choose(key.clone(), included);
+                        self.sync_tree();
+                    }
+                    ui.label(format!(
+                        "Selection: {}",
+                        selection_source_label(self.model.selection_source(&key))
+                    ));
+                    ui.label(
+                        "Full source · Full detail (per-file detail modes are not available until M5)",
+                    );
+                } else {
+                    ui.label(format!(
+                        "{} — {}",
+                        entry_state_label(entry.state),
+                        reason_label(&entry.reason)
+                    ));
+                }
+            });
+            if !entry.detection.recommendations.is_empty() {
+                ui.label(format!(
+                    "Recommendations: {}",
+                    entry
+                        .detection
+                        .recommendations
+                        .iter()
+                        .map(|reason| reason.description())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ));
+            }
+        } else if entry.kind == EntryKind::Directory {
+            let counts = self.tree.counts_for(&key);
+            ui.label(format!(
+                "Folder · {} eligible descendants · {} selected · {} known",
+                counts.eligible_files,
+                counts.selected_files,
+                format_bytes(counts.known_bytes)
+            ));
+            ui.label(reason_label(&entry.reason));
+        } else {
+            ui.label(format!(
+                "{} — {}",
+                entry_state_label(entry.state),
+                reason_label(&entry.reason)
+            ));
+        }
+
+        match self.preview.status {
+            PreviewLoadStatus::Empty => {
+                ui.label("Select an eligible file row to load a bounded source preview.");
+            }
+            PreviewLoadStatus::Waiting => {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label("Waiting for discovery to revalidate this preview…");
+                });
+            }
+            PreviewLoadStatus::Loading => {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label("Reading a bounded source preview…");
+                });
+            }
+            PreviewLoadStatus::Ready => {}
+            PreviewLoadStatus::Unavailable | PreviewLoadStatus::Failed => {
+                if let Some(issue) = &self.preview.issue {
+                    ui.colored_label(ui.visuals().warn_fg_color, issue);
+                }
+                if entry.kind == EntryKind::File && entry.state == EntryState::Admitted {
+                    if ui.button("Retry preview").clicked() {
+                        self.preview.retry();
+                        self.sync_preview_target(ui.ctx());
+                    }
+                }
+            }
+        }
+        if let Some(document) = self.preview.document.as_ref() {
+            if self.preview.status != PreviewLoadStatus::Ready {
+                return;
+            }
+            ui.horizontal_wrapped(|ui| {
+                if document.truncated {
+                    ui.label(format!(
+                        "Showing {} of {} bytes; preview and copy are limited to this prefix ({} loaded original lines).",
+                        format_bytes(document.preview_bytes as u64),
+                        format_bytes(document.source_bytes),
+                        document.line_count
+                    ));
+                } else {
+                    ui.label(format!(
+                        "Full source · {} bytes · {} original lines",
+                        format_bytes(document.source_bytes),
+                        document.line_count
+                    ));
+                }
+            });
+
+            let text_id =
+                preview_text_id(self.model.project_epoch(), self.model.catalog_epoch(), &key);
+            let line_id =
+                preview_line_input_id(self.model.project_epoch(), self.model.catalog_epoch(), &key);
+            let selected_range = egui::TextEdit::load_state(ui.ctx(), text_id)
+                .and_then(|state| preview_selection_range(&document.text, &state));
+            let mut request_jump = false;
+            let mut copy_selection = false;
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Original line");
+                let line_response = ui.add(
+                    egui::TextEdit::singleline(&mut self.preview.line_input)
+                        .id(line_id)
+                        .desired_width(72.0)
+                        .hint_text("1-based"),
+                );
+                if ui.button("Go to line").clicked()
+                    || (line_response.lost_focus()
+                        && ui.input(|input| input.key_pressed(egui::Key::Enter)))
+                {
+                    request_jump = true;
+                }
+                if ui
+                    .add_enabled(
+                        selected_range.is_some(),
+                        egui::Button::new("Copy selected text"),
+                    )
+                    .clicked()
+                {
+                    copy_selection = true;
+                }
+                ui.label("Ctrl+C also copies a text selection.");
+            });
+            if request_jump {
+                match self.preview.line_input.trim().parse::<usize>() {
+                    Ok(line) if line > 0 && line <= document.line_count => {
+                        self.preview.pending_line = Some(line);
+                        self.preview.pending_line_key = Some(key.clone());
+                        self.preview.jump_notice = None;
+                    }
+                    Ok(line) if line > document.line_count => {
+                        self.preview.jump_notice = Some(format!(
+                            "Line {line} is outside the {} lines currently available in this bounded preview.",
+                            document.line_count
+                        ));
+                    }
+                    _ => {
+                        self.preview.jump_notice =
+                            Some("Enter a positive, one-based original line number.".into());
+                    }
+                }
+            }
+            if copy_selection {
+                let result = selected_range
+                    .as_ref()
+                    .map(|range| &document.text[range.clone()])
+                    .ok_or_else(|| {
+                        io::Error::new(io::ErrorKind::InvalidInput, "no source text is selected")
+                    })
+                    .and_then(crate::utils::copy_text_to_clipboard);
+                self.preview.copy_status = Some(match result {
+                    Ok(()) => "Selected source text copied.".into(),
+                    Err(error) => format!("Could not copy selected source text: {error}"),
+                });
+            }
+            if let Some(notice) = &self.preview.jump_notice {
+                ui.colored_label(ui.visuals().warn_fg_color, notice);
+            }
+            if let Some(status) = &self.preview.copy_status {
+                ui.label(status);
+            }
+
+            let pending_line = self
+                .preview
+                .pending_line
+                .filter(|_| self.preview.pending_line_key.as_ref() == Some(&key));
+            let mut invalid_jump = false;
+            if let Some(line) = pending_line {
+                if let Some(byte_offset) = original_line_offset(&document.text, line) {
+                    let character_index = document.text[..byte_offset].chars().count();
+                    let mut state =
+                        egui::TextEdit::load_state(ui.ctx(), text_id).unwrap_or_default();
+                    state
+                        .cursor
+                        .set_char_range(Some(egui::text::CCursorRange::one(
+                            egui::text::CCursor::new(character_index),
+                        )));
+                    state.store(ui.ctx(), text_id);
+                    ui.ctx().memory_mut(|memory| memory.request_focus(text_id));
+                } else {
+                    self.preview.jump_notice = Some(format!(
+                        "Line {line} is outside the original lines currently loaded in the preview."
+                    ));
+                    invalid_jump = true;
+                }
+            }
+
+            let text = document.text.as_str();
+            let highlights = &document.highlights;
+            let mut layouter = |ui: &egui::Ui, text: &str, wrap_width: f32| {
+                preview_layouter(ui, text, highlights, wrap_width)
+            };
+            let mut read_only_text = text;
+            let mut jumped = false;
+            let project_epoch = self.model.project_epoch();
+            egui::ScrollArea::vertical()
+                .id_salt(("source-preview-scroll", project_epoch, key.as_path()))
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    let output = egui::TextEdit::multiline(&mut read_only_text)
+                        .id(text_id)
+                        .font(egui::TextStyle::Monospace)
+                        .desired_width(ui.available_width())
+                        .layouter(&mut layouter)
+                        .show(ui);
+                    if let Some(line) = pending_line {
+                        if let Some(byte_offset) = original_line_offset(text, line) {
+                            let character_index = text[..byte_offset].chars().count();
+                            let cursor = output
+                                .galley
+                                .pos_from_ccursor(egui::text::CCursor::new(character_index));
+                            let target = cursor.translate(output.galley_pos.to_vec2());
+                            ui.scroll_to_rect(target, Some(egui::Align::Center));
+                            jumped = true;
+                        }
+                    }
+                });
+            if jumped {
+                self.preview.pending_line = None;
+                self.preview.pending_line_key = None;
+            }
+            if invalid_jump {
+                self.preview.pending_line = None;
+                self.preview.pending_line_key = None;
+            }
+        } else if entry.kind == EntryKind::File
+            && entry.state == EntryState::Admitted
+            && self.preview.status == PreviewLoadStatus::Empty
+        {
+            ui.label("Source preview has not been requested.");
+        }
     }
 
     fn sync_tree(&mut self) {
@@ -841,6 +1661,26 @@ impl ContextApp {
         let Some(index) = self.tree.projected_index(&focused) else {
             return;
         };
+
+        let select_all =
+            ctx.input(|input| input.modifiers.command && input.key_pressed(egui::Key::A));
+        if select_all {
+            ctx.input_mut(|input| {
+                input.consume_key(egui::Modifiers::COMMAND, egui::Key::A);
+            });
+            if self.model.select_all_eligible() {
+                self.set_context_feedback(format!(
+                    "Selected all {} eligible files in the complete catalog.",
+                    self.model.selection_count()
+                ));
+                self.sync_tree();
+            } else {
+                self.set_context_feedback(
+                    "Wait for complete discovery before selecting all eligible files.",
+                );
+            }
+            return;
+        }
 
         let pressed = ctx.input(|input| {
             if input.modifiers != egui::Modifiers::NONE {
@@ -951,6 +1791,23 @@ impl ContextApp {
         {
             self.tree.set_focused(Some(widget.key.clone()));
             ctx.memory_mut(|memory| memory.request_focus(tree_anchor_id(project_epoch)));
+        } else if self.preview.selected_key.as_ref().is_some_and(|key| {
+            actual_focus
+                == Some(preview_text_id(
+                    project_epoch,
+                    self.model.catalog_epoch(),
+                    key,
+                ))
+                || actual_focus
+                    == Some(preview_line_input_id(
+                        project_epoch,
+                        self.model.catalog_epoch(),
+                        key,
+                    ))
+        }) {
+            // Keep the stable preview target while source text or its original
+            // line field owns actual egui focus. Tree keyboard actions remain
+            // gated on the separate tree anchor above.
         } else if actual_focus.is_some() || tab_pressed {
             self.tree.set_focused(None);
             self.tree.clear_scroll_target();
@@ -994,13 +1851,25 @@ impl ContextApp {
                     self.next_group_id = self.next_group_id.saturating_add(1);
                     self.groups.push(GroupEditor::empty(id));
                 }
-                if ui.button("Save changes").clicked() {
+                if self.group_can_save && ui.button("Save changes").clicked() {
                     let groups: Vec<_> = self
                         .groups
                         .iter()
                         .map(|editor| editor.group.clone())
                         .collect();
-                    save_filetypes(&groups);
+                    self.group_save_status = Some(match save_filetypes(&groups) {
+                        Ok(()) => "File type groups saved.".into(),
+                        Err(error) => format!("Could not save filetypes.json: {error}"),
+                    });
+                } else if !self.group_can_save {
+                    ui.add_enabled(false, egui::Button::new("Save changes"));
+                }
+                if let Some(status) = &self.group_save_status {
+                    if status.starts_with("Could not") {
+                        ui.colored_label(ui.visuals().error_fg_color, status);
+                    } else {
+                        ui.label(status);
+                    }
                 }
             });
         if group_changed {
@@ -1037,8 +1906,20 @@ impl ContextApp {
                         text: String::new(),
                     });
                 }
-                if ui.button("Save changes").clicked() {
-                    save_presets(&self.presets);
+                if self.preset_can_save && ui.button("Save changes").clicked() {
+                    self.preset_save_status = Some(match save_presets(&self.presets) {
+                        Ok(()) => "Presets saved.".into(),
+                        Err(error) => format!("Could not save presets.json: {error}"),
+                    });
+                } else if !self.preset_can_save {
+                    ui.add_enabled(false, egui::Button::new("Save changes"));
+                }
+                if let Some(status) = &self.preset_save_status {
+                    if status.starts_with("Could not") {
+                        ui.colored_label(ui.visuals().error_fg_color, status);
+                    } else {
+                        ui.label(status);
+                    }
                 }
             });
     }
@@ -1047,8 +1928,26 @@ impl ContextApp {
 enum TreeAction {
     Focus(RelativeKey),
     ToggleExpansion(RelativeKey),
-    FileSelection { key: RelativeKey, include: bool },
-    FolderSelection { key: RelativeKey, include: bool },
+    FileSelection {
+        key: RelativeKey,
+        include: bool,
+    },
+    FolderSelection {
+        key: RelativeKey,
+        include: bool,
+    },
+    IncludeOnly(RelativeKey),
+    Preview(RelativeKey),
+    OpenEditor(RelativeKey),
+    OpenFolder {
+        key: RelativeKey,
+        is_directory: bool,
+    },
+    CopyPath {
+        key: RelativeKey,
+        absolute: bool,
+    },
+    SearchScope(RelativeKey),
 }
 
 fn remove_group(
@@ -1088,6 +1987,24 @@ fn tree_anchor_id(project_epoch: u64) -> egui::Id {
 
 fn tree_control_id(project_epoch: u64, key: &RelativeKey, control: &'static str) -> egui::Id {
     tree_row_scope_id(project_epoch, key).with(control)
+}
+
+fn preview_text_id(project_epoch: u64, catalog_epoch: u64, key: &RelativeKey) -> egui::Id {
+    egui::Id::new((
+        "context-source-preview-text",
+        project_epoch,
+        catalog_epoch,
+        key.as_path(),
+    ))
+}
+
+fn preview_line_input_id(project_epoch: u64, catalog_epoch: u64, key: &RelativeKey) -> egui::Id {
+    egui::Id::new((
+        "context-source-preview-line",
+        project_epoch,
+        catalog_epoch,
+        key.as_path(),
+    ))
 }
 
 fn tree_click_sense() -> egui::Sense {
@@ -1208,6 +2125,12 @@ fn format_bytes(bytes: u64) -> String {
     }
 }
 
+const COMPACT_LAYOUT_WIDTH: f32 = 1180.0;
+
+fn compact_layout(width: f32) -> bool {
+    !width.is_finite() || width < COMPACT_LAYOUT_WIDTH
+}
+
 fn entry_state_label(state: EntryState) -> &'static str {
     match state {
         EntryState::Admitted => "Eligible",
@@ -1260,6 +2183,152 @@ fn selection_source_label(source: Option<SelectionSource>) -> String {
         Some(SelectionSource::ExplicitOnly) => "Explicit selection only".into(),
         None => "Not selectable".into(),
     }
+}
+
+fn context_folder_path(root: &Path, key: &RelativeKey, is_directory: bool) -> PathBuf {
+    let mut path = root.join(key.as_path());
+    if !is_directory {
+        path.pop();
+    }
+    path
+}
+
+fn dispatch_context_folder(
+    root: &ResolvedRoot,
+    key: &RelativeKey,
+    is_directory: bool,
+    cancel: &Cancellation,
+    launch: impl FnOnce(&Path) -> io::Result<()>,
+) -> io::Result<()> {
+    cancel.check()?;
+    let root_guard = DirectoryChain::capture(&root.path)?;
+    if root_guard.leaf() != root.identity {
+        return Err(io::Error::other(
+            "project directory changed; reload before opening this path",
+        ));
+    }
+    if !is_directory {
+        drop(root_guard.open_source(&root.path, key)?);
+    }
+
+    // A RelativeKey has only normal components; even taking its containing
+    // folder for a root-level file cannot escape the root.
+    let path = context_folder_path(&root.path, key, is_directory);
+    let folder_guard = DirectoryChain::capture(&path)?;
+    root_guard.check()?;
+    folder_guard.check()?;
+    cancel.check()?;
+    // The OS/file manager resolves the pathname again after these checks.
+    launch(&path)
+}
+
+fn dispatch_editor(
+    root: &ResolvedRoot,
+    entry: &Entry,
+    executable: &Path,
+    cancel: &Cancellation,
+) -> io::Result<()> {
+    cancel.check()?;
+    if entry.kind != EntryKind::File || entry.state != EntryState::Admitted {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "editor launch requires a currently eligible source file",
+        ));
+    }
+    let root_guard = DirectoryChain::capture(&root.path)?;
+    if root_guard.leaf() != root.identity {
+        return Err(io::Error::other(
+            "project directory changed; reload before opening this source",
+        ));
+    }
+    let source = root_guard.open_source(&root.path, &entry.key)?;
+    let stamp = inspect(&source)?;
+    let metadata = source.metadata()?;
+    if entry
+        .identity
+        .is_some_and(|identity| identity != stamp.identity)
+        || entry.bytes.is_some_and(|size| size != metadata.len())
+        || entry
+            .modified
+            .is_some_and(|modified| metadata.modified().ok() != Some(modified))
+    {
+        return Err(io::Error::other(
+            "source changed since discovery; refresh before opening it",
+        ));
+    }
+    root_guard.check()?;
+    let source_path = root.path.join(entry.key.as_path());
+    drop(source);
+    cancel.check()?;
+    crate::utils::launch_trusted_editor(executable, &source_path)
+}
+
+fn preview_layouter(
+    ui: &egui::Ui,
+    text: &str,
+    highlights: &[crate::preview_job::HighlightSpan],
+    wrap_width: f32,
+) -> Arc<egui::Galley> {
+    let plain = ui.visuals().text_color();
+    let mut job = egui::text::LayoutJob::default();
+    job.wrap.max_width = wrap_width;
+    let format = |color| egui::TextFormat {
+        font_id: egui::FontId::monospace(13.0),
+        color,
+        ..Default::default()
+    };
+    let mut offset = 0;
+    for span in highlights {
+        if span.range.start < offset || span.range.end > text.len() {
+            continue;
+        }
+        if span.range.start > offset {
+            job.append(&text[offset..span.range.start], 0.0, format(plain));
+        }
+        let color = match span.kind {
+            HighlightKind::Keyword => ui.visuals().hyperlink_color,
+            HighlightKind::String => ui.visuals().warn_fg_color,
+            HighlightKind::Comment => ui.visuals().weak_text_color(),
+            HighlightKind::Number => ui.visuals().error_fg_color,
+        };
+        job.append(&text[span.range.clone()], 0.0, format(color));
+        offset = span.range.end;
+    }
+    if offset < text.len() {
+        job.append(&text[offset..], 0.0, format(plain));
+    }
+    ui.fonts(|fonts| fonts.layout_job(job))
+}
+
+fn preview_selection_range(
+    text: &str,
+    state: &egui::widgets::text_edit::TextEditState,
+) -> Option<std::ops::Range<usize>> {
+    let range = state.cursor.char_range()?;
+    let start = range.primary.index.min(range.secondary.index);
+    let end = range.primary.index.max(range.secondary.index);
+    if start == end {
+        return None;
+    }
+    Some(char_index_to_byte(text, start)..char_index_to_byte(text, end))
+}
+
+fn char_index_to_byte(text: &str, index: usize) -> usize {
+    text.char_indices()
+        .nth(index)
+        .map_or(text.len(), |(byte, _)| byte)
+}
+
+fn original_line_offset(text: &str, line: usize) -> Option<usize> {
+    if line == 0 {
+        return None;
+    }
+    if line == 1 {
+        return Some(0);
+    }
+    text.match_indices('\n')
+        .nth(line - 2)
+        .map(|(offset, _)| offset + 1)
 }
 
 fn tree_row_text(
@@ -1449,6 +2518,7 @@ impl eframe::App for ContextApp {
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
         if ctx.input(|i| i.viewport().close_requested()) {
             self.model.close();
+            self.preview.clear();
             if self.model.export.is_some() {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             }
@@ -1458,22 +2528,51 @@ impl eframe::App for ContextApp {
                 self.path = root.display().to_string();
             }
         }
+        self.poll_context_launch();
         self.sync_tree();
+        if self
+            .search_request
+            .as_ref()
+            .is_some_and(|request| request.project_epoch != self.model.project_epoch())
+        {
+            self.search_request = None;
+            self.search_notice = None;
+        }
+        self.sync_preview_target(ctx);
         if self.model.closing && self.model.export.is_none() {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
         if let Some(size) = ctx.input(|i| i.viewport().inner_rect.map(|r| r.size())) {
-            if size.x >= 540. && size.y >= 420. {
-                self.model.prefs.size = [size.x, size.y];
+            self.model.prefs.remember_window_size([size.x, size.y]);
+        }
+        if ctx.input(|input| input.key_pressed(egui::Key::Escape)) {
+            if self.manage_groups || self.manage_presets {
+                self.manage_groups = false;
+                self.manage_presets = false;
+                ctx.input_mut(|input| {
+                    input.consume_key(egui::Modifiers::NONE, egui::Key::Escape);
+                });
+            } else if !ctx.wants_keyboard_input()
+                && (self.search_request.is_some() || self.search_notice.is_some())
+            {
+                self.search_request = None;
+                self.search_notice = None;
+                ctx.input_mut(|input| {
+                    input.consume_key(egui::Modifiers::NONE, egui::Key::Escape);
+                });
             }
         }
-        let shortcuts = !self.manage_groups && !self.manage_presets && !self.model.closing;
+        let modal_open = self.manage_groups || self.manage_presets;
+        let shortcuts = !modal_open && !self.model.closing && !ctx.wants_keyboard_input();
         if shortcuts && self.model.export.is_none() {
             if ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::O)) {
                 self.browse();
             }
             if ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::L)) {
                 ctx.memory_mut(|m| m.request_focus(egui::Id::new("project-path")));
+            }
+            if ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::F)) {
+                self.request_search(ctx.input(|i| i.modifiers.shift));
             }
             if ctx.input(|i| i.key_pressed(egui::Key::F5)) {
                 self.model.refresh(&self.output());
@@ -1491,35 +2590,56 @@ impl eframe::App for ContextApp {
             }
         }
         egui::TopBottomPanel::top("project").show(ctx, |ui| self.toolbar(ui));
-        egui::TopBottomPanel::bottom("output").show(ctx, |ui| {
-            self.output_panel(ui, shortcuts);
-            if let Some(error) = &self.settings_error {
-                ui.label(error);
-            }
-        });
-        let narrow = ctx.screen_rect().width() < 760.;
-        if narrow {
-            egui::CentralPanel::default().show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    ui.selectable_value(&mut self.compact_settings, false, "Files");
-                    ui.selectable_value(&mut self.compact_settings, true, "Settings");
+        let output_height = self.model.prefs.output_height;
+        let output_panel = egui::TopBottomPanel::bottom("output")
+            .resizable(true)
+            .height_range(120.0..=360.0)
+            .default_height(output_height)
+            .show(ctx, |ui| {
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    self.output_panel(ui, shortcuts);
+                    if let Some(error) = &self.settings_error {
+                        ui.label(error);
+                    }
                 });
-                if self.compact_settings {
-                    egui::ScrollArea::vertical().show(ui, |ui| self.settings(ui));
-                } else {
-                    self.files(ui);
+            });
+        self.model
+            .prefs
+            .remember_output_height(output_panel.response.rect.height());
+        if compact_layout(ctx.screen_rect().width()) {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.selectable_value(&mut self.compact_tab, CompactTab::Files, "Files");
+                    ui.selectable_value(&mut self.compact_tab, CompactTab::Preview, "Preview");
+                    ui.selectable_value(&mut self.compact_tab, CompactTab::Settings, "Settings");
+                });
+                ui.separator();
+                match self.compact_tab {
+                    CompactTab::Files => self.files(ui),
+                    CompactTab::Preview => self.preview(ui),
+                    CompactTab::Settings => {
+                        egui::ScrollArea::vertical().show(ui, |ui| self.settings(ui));
+                    }
                 }
             });
         } else {
-            let panel = egui::SidePanel::right("settings")
+            let tree_panel = egui::SidePanel::left("files")
+                .resizable(true)
+                .width_range(250.0..=520.0)
+                .default_width(self.model.prefs.tree_width)
+                .show(ctx, |ui| self.files(ui));
+            let settings_panel = egui::SidePanel::right("settings")
                 .resizable(true)
                 .width_range(220. ..=440.)
                 .default_width(self.model.prefs.settings_width)
                 .show(ctx, |ui| {
                     egui::ScrollArea::vertical().show(ui, |ui| self.settings(ui))
                 });
-            self.model.prefs.settings_width = panel.response.rect.width();
-            egui::CentralPanel::default().show(ctx, |ui| self.files(ui));
+            self.model.prefs.remember_panel_widths(
+                tree_panel.response.rect.width(),
+                settings_panel.response.rect.width(),
+            );
+            egui::CentralPanel::default().show(ctx, |ui| self.preview(ui));
         }
         self.managers(ctx);
     }
@@ -1528,6 +2648,10 @@ impl eframe::App for ContextApp {
 impl Drop for ContextApp {
     fn drop(&mut self) {
         self.model.close();
+        self.preview.clear();
+        if let Some(job) = &self.context_launch {
+            job.work.cancel.cancel();
+        }
         if let Some(path) = &self.settings_path {
             if let Err(err) = self.model.prefs.save_session(path) {
                 eprintln!("Could not save GUI settings to {}: {err}", path.display());
@@ -1589,7 +2713,19 @@ mod tests {
             group: None,
             manage_presets: false,
             manage_groups: false,
-            compact_settings: false,
+            compact_tab: CompactTab::Files,
+            preview: PreviewState::default(),
+            group_can_save: true,
+            group_save_status: None,
+            preset_can_save: true,
+            preset_save_status: None,
+            search_request: None,
+            search_notice: None,
+            context_feedback: None,
+            context_action_revision: 0,
+            editor_executable: None,
+            editor_status: None,
+            context_launch: None,
         };
         app.model.load(root, &output);
         loop {
@@ -1605,6 +2741,15 @@ mod tests {
     }
 
     fn run_tree_frame(app: &mut ContextApp, ctx: &egui::Context, events: Vec<egui::Event>) {
+        run_tree_frame_with_modifiers(app, ctx, events, egui::Modifiers::NONE);
+    }
+
+    fn run_tree_frame_with_modifiers(
+        app: &mut ContextApp,
+        ctx: &egui::Context,
+        events: Vec<egui::Event>,
+        modifiers: egui::Modifiers,
+    ) {
         let _ = ctx.run(
             egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(
@@ -1612,6 +2757,7 @@ mod tests {
                     egui::vec2(720.0, 520.0),
                 )),
                 events,
+                modifiers,
                 focused: true,
                 ..Default::default()
             },
@@ -1626,12 +2772,20 @@ mod tests {
     }
 
     fn key_event(key: egui::Key, pressed: bool) -> egui::Event {
+        key_event_with_modifiers(key, pressed, egui::Modifiers::NONE)
+    }
+
+    fn key_event_with_modifiers(
+        key: egui::Key,
+        pressed: bool,
+        modifiers: egui::Modifiers,
+    ) -> egui::Event {
         egui::Event::Key {
             key,
             physical_key: Some(key),
             pressed,
             repeat: false,
-            modifiers: egui::Modifiers::NONE,
+            modifiers,
         }
     }
 
@@ -1901,6 +3055,306 @@ mod tests {
             ..SelectionCounts::default()
         };
         assert!(!folder_selection_target(all, Some(true)));
+    }
+
+    #[test]
+    fn preview_text_focus_preserves_the_stable_tree_target_without_tree_key_interception() {
+        let (mut app, _fixture, ctx) = headless_app(3);
+        let key = relative("file-0000.rs");
+        let epoch = app.model.project_epoch();
+        let text_id = preview_text_id(epoch, app.model.catalog_epoch(), &key);
+        app.tree.set_focused(Some(key.clone()));
+        app.preview.selected_key = Some(key.clone());
+        app.tree.prepare_projection();
+        let selected_before = app.model.selected_keys().clone();
+        let mut read_only = "synthetic preview";
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(720.0, 520.0),
+                )),
+                focused: true,
+                ..Default::default()
+            },
+            |ctx| {
+                ctx.memory_mut(|memory| memory.request_focus(text_id));
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    ui.add(egui::TextEdit::multiline(&mut read_only).id(text_id));
+                });
+            },
+        );
+        assert_eq!(ctx.memory(|memory| memory.focused()), Some(text_id));
+        app.reconcile_tree_focus(&ctx, Vec::new());
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(720.0, 520.0),
+                )),
+                events: vec![key_event(egui::Key::ArrowDown, true)],
+                focused: true,
+                ..Default::default()
+            },
+            |ctx| {
+                app.tree_keyboard(ctx);
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    ui.add(egui::TextEdit::multiline(&mut read_only).id(text_id));
+                });
+            },
+        );
+
+        assert_eq!(ctx.memory(|memory| memory.focused()), Some(text_id));
+        assert_eq!(app.tree.focused(), Some(&key));
+        assert_eq!(app.model.selected_keys(), &selected_before);
+    }
+
+    #[test]
+    fn preview_buffer_is_read_only_but_unicode_selection_is_copyable() {
+        let original = "fn café() { value = \"kept\"; }\n";
+        let mut read_only = original;
+        let ctx = egui::Context::default();
+        let id = egui::Id::new("test-read-only-preview");
+        ctx.memory_mut(|memory| memory.request_focus(id));
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(480.0, 240.0),
+                )),
+                events: vec![egui::Event::Text("mutated".into())],
+                focused: true,
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    ui.add(
+                        egui::TextEdit::multiline(&mut read_only)
+                            .id(id)
+                            .interactive(true),
+                    );
+                });
+            },
+        );
+        assert_eq!(read_only, original);
+
+        let text = "aé界z";
+        let mut state = egui::widgets::text_edit::TextEditState::default();
+        state
+            .cursor
+            .set_char_range(Some(egui::text::CCursorRange::two(
+                egui::text::CCursor::new(1),
+                egui::text::CCursor::new(3),
+            )));
+        let selection = preview_selection_range(text, &state).unwrap();
+        assert_eq!(&text[selection], "é界");
+    }
+
+    #[test]
+    fn ctrl_a_selects_all_only_when_the_tree_anchor_owns_focus() {
+        let (mut app, _fixture, ctx) = headless_app(4);
+        let first = relative("file-0000.rs");
+        app.model.choose(first.clone(), false);
+        app.sync_tree();
+        let partial = app.model.selected_keys().clone();
+        let command_a = key_event_with_modifiers(egui::Key::A, true, egui::Modifiers::COMMAND);
+        run_tree_frame_with_modifiers(
+            &mut app,
+            &ctx,
+            vec![command_a.clone()],
+            egui::Modifiers::COMMAND,
+        );
+        assert_eq!(app.model.selected_keys(), &partial);
+
+        let anchor = tree_anchor_id(app.model.project_epoch());
+        ctx.memory_mut(|memory| memory.request_focus(anchor));
+        run_tree_frame_with_modifiers(
+            &mut app,
+            &ctx,
+            vec![command_a.clone()],
+            egui::Modifiers::COMMAND,
+        );
+        assert_eq!(app.model.selection_count(), 4);
+        assert!(app.model.selected(&first));
+
+        app.model.choose(first.clone(), false);
+        let after_deselect = app.model.selected_keys().clone();
+        ctx.memory_mut(|memory| {
+            memory.request_focus(egui::Id::new("project-tree-filter"));
+        });
+        run_tree_frame_with_modifiers(&mut app, &ctx, vec![command_a], egui::Modifiers::COMMAND);
+        assert_eq!(app.model.selected_keys(), &after_deselect);
+    }
+
+    #[test]
+    fn compact_layout_threshold_keeps_a_tabbed_route_for_small_windows() {
+        assert!(compact_layout(760.0));
+        assert!(compact_layout(COMPACT_LAYOUT_WIDTH - 0.1));
+        assert!(!compact_layout(COMPACT_LAYOUT_WIDTH));
+        assert!(compact_layout(f32::NAN));
+    }
+
+    fn resolved_test_root(path: &Path) -> ResolvedRoot {
+        let path = path.canonicalize().unwrap();
+        let identity = DirectoryChain::capture(&path).unwrap().leaf();
+        ResolvedRoot { path, identity }
+    }
+
+    fn folder_dispatch_error_after_change(
+        root: ResolvedRoot,
+        key: RelativeKey,
+        change: impl FnOnce(),
+    ) -> io::Error {
+        // The requested directory was safe when queued. Block the worker
+        // before its dispatch so the replacement needs no timing or OS opener.
+        let expected = root.path.join(key.as_path());
+        dispatch_context_folder(&root, &key, true, &Cancellation::default(), |path| {
+            assert_eq!(path, expected);
+            Ok(())
+        })
+        .unwrap();
+        let (release_tx, release_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+        let work = Job::start(
+            Arc::new(move || {
+                let _ = done_tx.send(());
+            }),
+            move |cancel| {
+                release_rx
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("synthetic folder worker was not released");
+                dispatch_context_folder(&root, &key, true, cancel, |path| {
+                    panic!("unsafe path was sent to the file manager: {path:?}");
+                })
+            },
+        )
+        .unwrap();
+        change();
+        release_tx.send(()).unwrap();
+        done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("synthetic folder worker did not finish");
+        work.poll().unwrap().unwrap().unwrap_err()
+    }
+
+    #[test]
+    fn folder_dispatch_rejects_a_directory_replaced_by_a_file() {
+        let fixture = tempfile::tempdir().unwrap();
+        let folder = fixture.path().join("folder");
+        fs::create_dir(&folder).unwrap();
+        let error = folder_dispatch_error_after_change(
+            resolved_test_root(fixture.path()),
+            relative("folder"),
+            || {
+                fs::remove_dir(&folder).unwrap();
+                fs::write(&folder, "synthetic replacement").unwrap();
+            },
+        );
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "{error}");
+    }
+
+    #[cfg(any(windows, unix))]
+    #[test]
+    fn folder_dispatch_rejects_a_link_inserted_in_the_target_chain() {
+        let fixture = tempfile::tempdir().unwrap();
+        let project = fixture.path().join("project");
+        let branch = project.join("branch");
+        let outside = fixture.path().join("outside");
+        fs::create_dir_all(branch.join("folder")).unwrap();
+        fs::create_dir_all(outside.join("folder")).unwrap();
+        let error = folder_dispatch_error_after_change(
+            resolved_test_root(&project),
+            relative("branch/folder"),
+            || {
+                fs::remove_dir_all(&branch).unwrap();
+                #[cfg(windows)]
+                {
+                    let status = std::process::Command::new("cmd")
+                        .args(["/C", "mklink", "/J"])
+                        .arg(&branch)
+                        .arg(&outside)
+                        .output()
+                        .unwrap();
+                    assert!(status.status.success(), "{status:?}");
+                }
+                #[cfg(unix)]
+                std::os::unix::fs::symlink(&outside, &branch).unwrap();
+            },
+        );
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "{error}");
+    }
+
+    #[test]
+    fn folder_dispatch_rejects_a_replaced_project_root() {
+        let fixture = tempfile::tempdir().unwrap();
+        let project = fixture.path().join("project");
+        fs::create_dir_all(project.join("folder")).unwrap();
+        let error = folder_dispatch_error_after_change(
+            resolved_test_root(&project),
+            relative("folder"),
+            || {
+                fs::rename(&project, fixture.path().join("old root")).unwrap();
+                fs::create_dir_all(project.join("folder")).unwrap();
+            },
+        );
+        assert!(
+            error.to_string().contains("project directory changed"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn folder_dispatch_for_root_level_file_opens_only_the_project_directory() {
+        let fixture = tempfile::tempdir().unwrap();
+        fs::write(fixture.path().join("source.rs"), "synthetic").unwrap();
+        let root = resolved_test_root(fixture.path());
+        dispatch_context_folder(
+            &root,
+            &relative("source.rs"),
+            false,
+            &Cancellation::default(),
+            |path| {
+                assert_eq!(path, root.path);
+                Ok(())
+            },
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn late_folder_launcher_result_does_not_replace_newer_context_feedback() {
+        let (mut app, _fixture, _ctx) = headless_app(1);
+        let (release_tx, release_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+        let work = Job::start(
+            Arc::new(move || {
+                let _ = done_tx.send(());
+            }),
+            move |_| {
+                release_rx
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("synthetic launcher was not released");
+                Err(io::Error::other("synthetic launcher failure"))
+            },
+        )
+        .unwrap();
+        app.context_launch = Some(ContextLaunchJob {
+            project_epoch: app.model.project_epoch(),
+            action_revision: app.context_action_revision,
+            description: "file manager for synthetic folder".into(),
+            work,
+        });
+        app.set_context_feedback("newer context action");
+        release_tx.send(()).unwrap();
+        done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("synthetic launcher did not finish");
+
+        app.poll_context_launch();
+        assert_eq!(
+            app.context_feedback.as_deref(),
+            Some("newer context action")
+        );
     }
 
     #[test]

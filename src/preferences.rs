@@ -7,6 +7,9 @@ use std::{
 
 const LIMIT: usize = 20;
 const VERSION: u32 = 1;
+const DEFAULT_SIZE: [f32; 2] = [950.0, 700.0];
+const MIN_SIZE: [f32; 2] = [540.0, 420.0];
+const MAX_SIZE: [f32; 2] = [1920.0, 1200.0];
 
 #[derive(Deserialize, Serialize)]
 pub(crate) struct Preferences {
@@ -17,6 +20,10 @@ pub(crate) struct Preferences {
     pub recent: Vec<PathBuf>,
     pub size: [f32; 2],
     pub settings_width: f32,
+    #[serde(default = "default_tree_width")]
+    pub tree_width: f32,
+    #[serde(default = "default_output_height")]
+    pub output_height: f32,
 }
 
 impl Default for Preferences {
@@ -25,9 +32,27 @@ impl Default for Preferences {
             version: VERSION,
             writable_path: None,
             recent: vec![],
-            size: [950., 700.],
+            size: DEFAULT_SIZE,
             settings_width: 280.,
+            tree_width: default_tree_width(),
+            output_height: default_output_height(),
         }
+    }
+}
+
+fn default_tree_width() -> f32 {
+    360.0
+}
+
+fn default_output_height() -> f32 {
+    180.0
+}
+
+fn bounded(value: f32, fallback: f32, min: f32, max: f32) -> f32 {
+    if value.is_finite() {
+        value.clamp(min, max)
+    } else {
+        fallback
     }
 }
 
@@ -87,12 +112,31 @@ impl Preferences {
             settings.remember(path);
         }
         settings.size = [
-            settings.size[0].clamp(540., 1920.),
-            settings.size[1].clamp(420., 1200.),
+            bounded(settings.size[0], DEFAULT_SIZE[0], MIN_SIZE[0], MAX_SIZE[0]),
+            bounded(settings.size[1], DEFAULT_SIZE[1], MIN_SIZE[1], MAX_SIZE[1]),
         ];
-        settings.settings_width = settings.settings_width.clamp(220., 440.);
+        settings.settings_width = bounded(settings.settings_width, 280., 220., 440.);
+        settings.tree_width = bounded(settings.tree_width, default_tree_width(), 250., 520.);
+        settings.output_height =
+            bounded(settings.output_height, default_output_height(), 120., 360.);
         settings.writable_path = Some(path.to_owned());
         Ok(settings)
+    }
+
+    pub fn remember_window_size(&mut self, size: [f32; 2]) {
+        self.size = [
+            bounded(size[0], self.size[0], MIN_SIZE[0], MAX_SIZE[0]),
+            bounded(size[1], self.size[1], MIN_SIZE[1], MAX_SIZE[1]),
+        ];
+    }
+
+    pub fn remember_panel_widths(&mut self, tree: f32, settings: f32) {
+        self.tree_width = bounded(tree, self.tree_width, 250., 520.);
+        self.settings_width = bounded(settings, self.settings_width, 220., 440.);
+    }
+
+    pub fn remember_output_height(&mut self, height: f32) {
+        self.output_height = bounded(height, self.output_height, 120., 360.);
     }
 
     /// Only a successful read (including a missing file) authorizes saving.
@@ -261,6 +305,44 @@ mod tests {
         )?;
         assert!(Preferences::load(&file).is_err());
         assert_eq!(fs::read_to_string(legacy)?, "untouched");
+        Ok(())
+    }
+
+    #[test]
+    fn restored_and_live_panel_dimensions_are_sanitized_without_position_state() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let file = dir.path().join("gui-v1.json");
+        fs::write(
+            &file,
+            r#"{"version":1,"recent":[],"size":[9000,10],"settings_width":900,"tree_width":900,"output_height":10}"#,
+        )?;
+        let mut prefs = Preferences::load(&file)?;
+        assert_eq!(prefs.size, [1920., 420.]);
+        assert_eq!(prefs.settings_width, 440.);
+        assert_eq!(prefs.tree_width, 520.);
+        assert_eq!(prefs.output_height, 120.);
+
+        prefs.remember_window_size([f32::NAN, 9000.]);
+        prefs.remember_panel_widths(f32::INFINITY, 100.);
+        prefs.remember_output_height(f32::NAN);
+        assert_eq!(prefs.size, [1920., 1200.]);
+        assert_eq!(prefs.tree_width, 520.);
+        assert_eq!(prefs.settings_width, 220.);
+        assert_eq!(prefs.output_height, 120.);
+        Ok(())
+    }
+
+    #[test]
+    fn old_version_one_preferences_default_new_panel_dimensions() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let file = dir.path().join("gui-v1.json");
+        fs::write(
+            &file,
+            r#"{"version":1,"recent":[],"size":[900,600],"settings_width":280}"#,
+        )?;
+        let prefs = Preferences::load(&file)?;
+        assert_eq!(prefs.tree_width, default_tree_width());
+        assert_eq!(prefs.output_height, default_output_height());
         Ok(())
     }
 }

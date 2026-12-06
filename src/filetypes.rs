@@ -1,6 +1,9 @@
 use serde::{Deserialize, Serialize};
-use std::fs;
-use std::path::Path;
+use std::{
+    fs,
+    io::{self, Error, ErrorKind, Write},
+    path::Path,
+};
 
 const FILETYPES_FILE: &str = "filetypes.json";
 
@@ -8,6 +11,12 @@ const FILETYPES_FILE: &str = "filetypes.json";
 pub struct FileTypeGroup {
     pub name: String,
     pub extensions: Vec<String>,
+}
+
+pub(crate) struct FileTypeLoad {
+    pub groups: Vec<FileTypeGroup>,
+    pub can_save: bool,
+    pub issue: Option<String>,
 }
 
 /// Finds a file type group by name using case-insensitive exact matching.
@@ -88,29 +97,73 @@ pub fn get_filetypes() -> Vec<FileTypeGroup> {
 }
 
 pub(crate) fn load_filetypes(write_defaults: bool) -> Vec<FileTypeGroup> {
-    if Path::new(FILETYPES_FILE).exists() {
-        let data = fs::read_to_string(FILETYPES_FILE).unwrap_or_default();
-        serde_json::from_str(&data).unwrap_or_default()
-    } else {
-        let default = vec![
-            FileTypeGroup {
-                name: "Rust".into(),
-                extensions: vec!["rs".into()],
-            },
-            FileTypeGroup {
-                name: "JSON".into(),
-                extensions: vec!["json".into()],
-            },
-            FileTypeGroup {
-                name: "Lua".into(),
-                extensions: vec!["lua".into()],
-            },
-        ];
-        if write_defaults {
-            save_filetypes(&default);
+    match read_filetypes(Path::new(FILETYPES_FILE)) {
+        Ok(Some(groups)) => groups,
+        Ok(None) => {
+            let defaults = default_filetypes();
+            if write_defaults {
+                let _ = save_filetypes(&defaults);
+            }
+            defaults
         }
-        default
+        // Preserve the legacy CLI fallback for an existing invalid store.
+        // The GUI has a checked loader that also disables replacement.
+        Err(_) => Vec::new(),
     }
+}
+
+pub(crate) fn load_filetypes_for_gui() -> FileTypeLoad {
+    load_filetypes_for_gui_at(Path::new(FILETYPES_FILE))
+}
+
+fn load_filetypes_for_gui_at(path: &Path) -> FileTypeLoad {
+    match read_filetypes(path) {
+        Ok(Some(groups)) => FileTypeLoad {
+            groups,
+            can_save: true,
+            issue: None,
+        },
+        Ok(None) => FileTypeLoad {
+            groups: default_filetypes(),
+            can_save: true,
+            issue: None,
+        },
+        Err(error) => FileTypeLoad {
+            groups: default_filetypes(),
+            can_save: false,
+            issue: Some(format!(
+                "Could not load {}: {error}. These defaults are session-only; repair the file before saving.",
+                path.display()
+            )),
+        },
+    }
+}
+
+fn read_filetypes(path: &Path) -> io::Result<Option<Vec<FileTypeGroup>>> {
+    match fs::read_to_string(path) {
+        Ok(data) => serde_json::from_str(&data)
+            .map(Some)
+            .map_err(io::Error::from),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+fn default_filetypes() -> Vec<FileTypeGroup> {
+    vec![
+        FileTypeGroup {
+            name: "Rust".into(),
+            extensions: vec!["rs".into()],
+        },
+        FileTypeGroup {
+            name: "JSON".into(),
+            extensions: vec!["json".into()],
+        },
+        FileTypeGroup {
+            name: "Lua".into(),
+            extensions: vec!["lua".into()],
+        },
+    ]
 }
 
 /// Saves the current list of file type groups to `filetypes.json` in a human-readable format.
@@ -127,8 +180,8 @@ pub(crate) fn load_filetypes(write_defaults: bool) -> Vec<FileTypeGroup> {
 ///
 /// # Behavior
 /// - Serializes the list into pretty-printed JSON using `serde_json`.
-/// - Writes the result to a file named `filetypes.json` in the current working directory.
-/// - If serialization fails, writes an empty string to avoid crashing.
+/// - Publishes the result through a temporary sibling file in the current working directory.
+/// - Returns serialization and I/O errors instead of silently replacing the store with empty data.
 ///
 /// # File Format
 /// ```json
@@ -150,11 +203,11 @@ pub(crate) fn load_filetypes(write_defaults: bool) -> Vec<FileTypeGroup> {
 ///
 /// # Panics
 /// - This function does not panic.
-/// - All I/O and serialization errors are handled gracefully; write errors are ignored silently.
+/// - A failed save leaves the previous file in place.
 ///
 /// # Limitations
 /// - The output is UTF-8 encoded, but non-string extension types or invalid Unicode values will cause serialization failure.
-/// - No error reporting mechanism is used — failure to save is silent.
+/// - Extension validation and deduplication remain the caller’s responsibility.
 ///
 /// # Example
 /// ```rust
@@ -164,16 +217,48 @@ pub(crate) fn load_filetypes(write_defaults: bool) -> Vec<FileTypeGroup> {
 ///         extensions: vec!["html".to_string(), "css".to_string(), "js".to_string()],
 ///     }
 /// ];
-/// save_filetypes(&groups);
+/// save_filetypes(&groups).unwrap();
 /// ```
-pub fn save_filetypes(groups: &[FileTypeGroup]) {
-    let data = serde_json::to_string_pretty(groups).unwrap_or_default();
-    let _ = fs::write(FILETYPES_FILE, data);
+pub fn save_filetypes(groups: &[FileTypeGroup]) -> io::Result<()> {
+    save_filetypes_at(Path::new(FILETYPES_FILE), groups)
+}
+
+fn save_filetypes_at(path: &Path, groups: &[FileTypeGroup]) -> io::Result<()> {
+    let bytes = serde_json::to_vec_pretty(groups)?;
+    atomic_replace(path, &bytes)
+}
+
+fn atomic_replace(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if crate::file_ops::is_link(&metadata) || !metadata.is_file() => {
+            return Err(Error::new(
+                ErrorKind::InvalidInput,
+                "configuration target must be a regular, unlinked file",
+            ))
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    fs::create_dir_all(parent)?;
+    let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
+    temporary.write_all(bytes)?;
+    temporary.as_file().sync_all()?;
+    temporary.persist(path).map_err(|error| error.error)?;
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{find_filetype_group, format_available_filetype_groups, FileTypeGroup};
+    use super::{
+        find_filetype_group, format_available_filetype_groups, load_filetypes_for_gui_at,
+        save_filetypes_at, FileTypeGroup,
+    };
+    use std::{fs, io};
 
     fn group(name: &str) -> FileTypeGroup {
         FileTypeGroup {
@@ -233,5 +318,45 @@ mod tests {
             format_available_filetype_groups(&groups),
             "- Rust\n- JSON\n- Lua"
         );
+    }
+
+    #[test]
+    fn invalid_group_settings_are_session_only_and_failed_saves_preserve_targets() -> io::Result<()>
+    {
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("filetypes.json");
+        let invalid = b"not valid JSON";
+        fs::write(&path, invalid)?;
+
+        let loaded = load_filetypes_for_gui_at(&path);
+        assert!(!loaded.can_save);
+        assert!(loaded.issue.is_some());
+        assert_eq!(fs::read(&path)?, invalid);
+
+        let target_directory = temp.path().join("target-directory");
+        fs::create_dir(&target_directory)?;
+        fs::write(target_directory.join("sentinel"), "untouched")?;
+        assert!(save_filetypes_at(&target_directory, &loaded.groups).is_err());
+        assert_eq!(
+            fs::read_to_string(target_directory.join("sentinel"))?,
+            "untouched"
+        );
+        assert_eq!(fs::read(&path)?, invalid);
+        Ok(())
+    }
+
+    #[test]
+    fn group_store_roundtrips_and_missing_file_remains_saveable() -> io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("filetypes.json");
+        let loaded = load_filetypes_for_gui_at(&path);
+        assert!(loaded.can_save);
+        assert!(loaded.issue.is_none());
+        save_filetypes_at(&path, &loaded.groups)?;
+        let reloaded = load_filetypes_for_gui_at(&path);
+        assert!(reloaded.can_save);
+        assert_eq!(reloaded.groups.len(), 3);
+        assert!(path.is_file());
+        Ok(())
     }
 }

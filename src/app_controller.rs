@@ -654,6 +654,48 @@ impl Controller {
         self.changed();
     }
 
+    /// Replace all current choices with the eligible file or descendants of
+    /// the chosen folder. A folder rule also applies to later discoveries.
+    pub fn include_only(&mut self, key: &RelativeKey) {
+        let include_file = self.selectable_file(key);
+        let include_folder = self.selectable_folder(key);
+        if !include_file && !include_folder {
+            return;
+        }
+        self.file_choices.clear();
+        self.folder_rules.clear();
+        self.inherit = false;
+        if include_file {
+            self.file_choices.insert(key.clone(), true);
+        } else {
+            self.folder_rules.insert(key.clone(), true);
+        }
+        self.recompute_selected();
+        self.changed();
+    }
+
+    /// Select the complete eligible catalog only after discovery is finished;
+    /// partial scans must not be presented as an "all files" operation.
+    pub fn select_all_eligible(&mut self) -> bool {
+        if !self.complete || self.scan.is_some() {
+            return false;
+        }
+        self.file_choices.clear();
+        self.folder_rules.clear();
+        self.inherit = false;
+        self.file_choices.extend(
+            self.rows
+                .iter()
+                .filter(|entry| {
+                    entry.kind == EntryKind::File && entry.state == EntryState::Admitted
+                })
+                .map(|entry| (entry.key.clone(), true)),
+        );
+        self.recompute_selected();
+        self.changed();
+        true
+    }
+
     /// Remove every exact and folder choice, returning to the active Auto or
     /// manual-group recommendation. A drop-only root also re-enables that
     /// recommendation when the user explicitly requests a reset.
@@ -1322,6 +1364,54 @@ mod tests {
         assert!(matches!(
             f.app.selection_source(&key("src/support.data")),
             Some(SelectionSource::FolderRule { include: true, .. })
+        ));
+    }
+
+    #[test]
+    fn include_only_replaces_prior_choices_for_files_and_folder_descendants() {
+        let mut f = Fixture::new();
+        fs::create_dir(f.root.join("src")).unwrap();
+        fs::write(f.root.join("src/a.rs"), "fn a() {}").unwrap();
+        fs::write(f.root.join("src/support.data"), "support").unwrap();
+        f.load();
+
+        f.app.choose(key("sibling.rs"), true);
+        f.app.include_only(&key("src/a.rs"));
+        assert_eq!(f.app.selected_keys(), &BTreeSet::from([key("src/a.rs")]));
+
+        f.app.choose(key("sibling.rs"), true);
+        f.app.include_only(&key("src"));
+        assert_eq!(
+            f.app.selected_keys(),
+            &BTreeSet::from([key("src/a.rs"), key("src/support.data")])
+        );
+        assert_eq!(f.app.folder_rule(&key("src")), Some(true));
+        assert!(!f.app.inherit);
+    }
+
+    #[test]
+    fn select_all_eligible_waits_for_complete_discovery_and_excludes_unsafe_rows() {
+        let mut f = Fixture::new();
+        fs::write(f.root.join(".env"), "SYNTHETIC_NOT_A_SECRET").unwrap();
+        fs::write(f.root.join("tool.exe"), "synthetic binary marker").unwrap();
+        f.app.load(f.root.clone(), &f.output);
+        assert!(!f.app.select_all_eligible());
+        f.settle();
+
+        assert!(f.app.select_all_eligible());
+        let expected: BTreeSet<_> = f
+            .app
+            .rows
+            .iter()
+            .filter(|entry| entry.kind == EntryKind::File && entry.state == EntryState::Admitted)
+            .map(|entry| entry.key.clone())
+            .collect();
+        assert_eq!(f.app.selected_keys(), &expected);
+        assert!(!f.app.selected(&key(".env")));
+        assert!(!f.app.selected(&key("tool.exe")));
+        assert!(matches!(
+            f.app.selection_source(&key("main.rs")),
+            Some(SelectionSource::ManualFile { include: true })
         ));
     }
 }
