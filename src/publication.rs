@@ -1,7 +1,8 @@
 //! File identity and atomic sibling publication for local filesystems.
 use crate::context::Cancellation;
-use crate::file_ops::{is_git_component, is_link, verified_wrapper};
+use crate::file_ops::{is_git_component, is_link, replaceable_wrapper};
 use sha2::{Digest, Sha256};
+use std::cell::Cell;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Error, ErrorKind, Read, Seek};
 use std::path::{Path, PathBuf};
@@ -23,6 +24,91 @@ pub(crate) struct Stamp {
 }
 
 pub(crate) type Fingerprint = [u8; 32];
+
+/// Shared across preview planning, render passes and source revalidation.
+#[derive(Debug)]
+pub(crate) struct PreviewBudget {
+    remaining: Cell<usize>,
+}
+
+impl PreviewBudget {
+    pub(crate) const PER_FILE: usize = 4 * 1024 * 1024;
+
+    pub(crate) fn new() -> Self {
+        Self {
+            remaining: Cell::new(32 * 1024 * 1024),
+        }
+    }
+
+    pub(crate) fn limit(reason: &str) -> Error {
+        Error::new(
+            ErrorKind::FileTooLarge,
+            format!(
+                "Exact package preview unavailable: {reason}. Generate still uses the full inputs."
+            ),
+        )
+    }
+
+    pub(crate) fn check_file(&self, stamp: Stamp) -> io::Result<()> {
+        if stamp.size > Self::PER_FILE as u64 {
+            return Err(Self::limit(
+                "an input exceeds the 4 MiB per-file work limit",
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn charge(&self, n: usize) -> io::Result<()> {
+        self.remaining.set(
+            self.remaining
+                .get()
+                .checked_sub(n)
+                .ok_or_else(|| Self::limit("the 32 MiB aggregate input work limit was reached"))?,
+        );
+        Ok(())
+    }
+}
+
+pub(crate) fn read_chunks(
+    mut reader: impl Read,
+    cancel: &Cancellation,
+    budget: Option<&PreviewBudget>,
+    mut consume: impl FnMut(&[u8]),
+) -> io::Result<()> {
+    let mut chunk = [0; 16 * 1024];
+    let mut file_bytes = 0;
+    loop {
+        cancel.check()?;
+        let read = match reader.read(&mut chunk) {
+            Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+            other => other?,
+        };
+        cancel.check()?;
+        if read == 0 {
+            return Ok(());
+        }
+        if let Some(budget) = budget {
+            file_bytes += read;
+            if file_bytes > PreviewBudget::PER_FILE {
+                return Err(PreviewBudget::limit(
+                    "an input exceeds the 4 MiB per-file work limit",
+                ));
+            }
+            budget.charge(read)?;
+        }
+        consume(&chunk[..read]);
+    }
+}
+
+pub(crate) fn fingerprint_checked(
+    reader: impl Read,
+    cancel: &Cancellation,
+    budget: Option<&PreviewBudget>,
+) -> io::Result<Fingerprint> {
+    let mut hash = Sha256::new();
+    read_chunks(reader, cancel, budget, |chunk| hash.update(chunk))?;
+    Ok(hash.finalize().into())
+}
 
 pub(crate) fn fingerprint(mut reader: impl Read) -> io::Result<Fingerprint> {
     let mut hash = Sha256::new();
@@ -268,7 +354,11 @@ pub(crate) struct Destination {
 }
 
 impl Destination {
-    pub(crate) fn classify(root: &DirectoryChain, requested: &Path) -> io::Result<Self> {
+    pub(crate) fn classify(
+        root: &DirectoryChain,
+        requested: &Path,
+        preview: Option<(&Cancellation, &PreviewBudget)>,
+    ) -> io::Result<Self> {
         // Path::file_name/parent normalize away terminal separators and `/.`.
         // Do not turn a directory-only spelling into permission to replace a file.
         let separator = |&byte: &u8| byte == b'/' || (cfg!(windows) && byte == b'\\');
@@ -316,18 +406,29 @@ impl Destination {
                         "output has multiple hard links or an unknown link count",
                     ));
                 }
+                if let Some((_, budget)) = preview {
+                    budget.check_file(stamp)?;
+                }
                 let digest = if in_root {
                     let mut reader = BufReader::new(&mut file);
                     let mut bytes = Vec::new();
                     if !matches!(reader.fill_buf()?.first(), Some(b'<' | b'*')) || {
-                        reader.read_to_end(&mut bytes)?;
-                        !verified_wrapper(&bytes)
+                        if let Some((cancel, budget)) = preview {
+                            read_chunks(&mut reader, cancel, Some(budget), |chunk| {
+                                bytes.extend_from_slice(chunk)
+                            })?;
+                        } else {
+                            reader.read_to_end(&mut bytes)?;
+                        }
+                        !replaceable_wrapper(&bytes)
                     } {
                         return Err(unsafe_path(
                             "existing in-project output is not a verified wrapper artifact",
                         ));
                     }
                     Sha256::digest(&bytes).into()
+                } else if let Some((cancel, budget)) = preview {
+                    fingerprint_checked(&mut file, cancel, Some(budget))?
                 } else {
                     fingerprint(&mut file)?
                 };
@@ -343,7 +444,7 @@ impl Destination {
             existing_path,
             in_root,
         };
-        output.check()?;
+        output.check_with_budget(preview)?;
         Ok(output)
     }
 
@@ -371,6 +472,13 @@ impl Destination {
     }
 
     fn check(&self) -> io::Result<()> {
+        self.check_with_budget(None)
+    }
+
+    fn check_with_budget(
+        &self,
+        preview: Option<(&Cancellation, &PreviewBudget)>,
+    ) -> io::Result<()> {
         self.parent.check()?;
         if inspect(&open(&self.requested_parent.canonicalize()?, true)?)?.identity
             != self.parent.leaf()
@@ -382,7 +490,12 @@ impl Destination {
             (Some((_, old, digest)), Ok(_)) => {
                 let mut current = open_file(&self.path)?;
                 inspect(&current)? == *old
-                    && fingerprint(&mut current)? == *digest
+                    && match preview {
+                        Some((cancel, budget)) => {
+                            fingerprint_checked(&mut current, cancel, Some(budget))?
+                        }
+                        None => fingerprint(&mut current)?,
+                    } == *digest
                     && inspect(&current)? == *old
                     && inspect(&open_file(&self.path)?)? == *old
             }

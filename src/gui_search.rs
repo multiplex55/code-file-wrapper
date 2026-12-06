@@ -1998,6 +1998,9 @@ mod tests {
             )
         };
         let original = "é header\r\nalpha\r\nbeta\r\nhidden\r\nlast";
+        // This fixture pins the excerpt-only wire bytes. Summary modes have
+        // separate exact render/publication fixtures.
+        f.controller.summary_mode = crate::project_summary::Mode::Disabled;
         fs::write(&source, original).unwrap();
         refresh(&mut f);
         f.run_query("alpha", Mode::Content);

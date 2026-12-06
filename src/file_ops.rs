@@ -166,10 +166,20 @@ pub(crate) fn unambiguous_frame(tag: &str, contents: &str) -> bool {
 /// substring. The byte format has no authentication or escaping; ambiguous
 /// framing is deliberately not proof of provenance.
 pub(crate) fn verified_wrapper(bytes: &[u8]) -> bool {
+    classify_wrapper(bytes, false)
+}
+
+/// Artifact exclusion is not authority to overwrite a destination.
+pub(crate) fn replaceable_wrapper(bytes: &[u8]) -> bool {
+    classify_wrapper(bytes, true)
+}
+
+fn classify_wrapper(bytes: &[u8], authorize: bool) -> bool {
     let Ok(mut rest) = std::str::from_utf8(bytes) else {
         return false;
     };
     let mut previous = None;
+    let mut emitted = std::collections::BTreeSet::new();
     while let Some(opening) = rest.strip_prefix('<') {
         let Some((tag, body)) = opening.split_once(">\n") else {
             return false;
@@ -188,7 +198,25 @@ pub(crate) fn verified_wrapper(bytes: &[u8]) -> bool {
         let Some((_, next)) = body.split_once(&closing) else {
             return false;
         };
+        if authorize {
+            emitted.insert(key.clone());
+        }
         previous = Some(key);
+        rest = next;
+    }
+    if let Some(metadata) = rest.strip_prefix(crate::project_summary::START) {
+        let Some((body, next)) = metadata.split_once(crate::project_summary::END) else {
+            return false;
+        };
+        if (authorize && !crate::project_summary::valid_records(body, &emitted))
+            || previous.is_none()
+            || body.is_empty()
+            || !body.ends_with('\n')
+            || !(body.starts_with("  Project: ") || body.starts_with("  Alias "))
+            || !body.lines().all(|line| line.starts_with("  "))
+        {
+            return false;
+        }
         rest = next;
     }
     let Some(tail) = rest.strip_prefix(FOOTER) else {
@@ -302,6 +330,63 @@ mod tests {
         assert!(verified_wrapper(
             format!("<ok.rs>\nbody\n</ok.rs>\n\n{FOOTER}").as_bytes()
         ));
+    }
+
+    #[test]
+    fn v1_manifest_evidence_requires_unique_native_key_order_for_replacement() -> io::Result<()> {
+        use crate::project_summary::{path, END, START};
+        let (_temp, root) = project_fixture()?;
+        fs::write(root.join("ok.rs"), "fresh source")?;
+        let destination = root.join("output.txt");
+        let mut keys = [
+            RelativeKey::new(Path::new("a-/Cargo.toml"))?,
+            RelativeKey::new(Path::new("a/Cargo.toml"))?,
+        ];
+        keys.sort();
+        let [first, second] = keys.each_ref().map(path);
+        let package = |evidence: &[&str]| {
+            let declarations: String = evidence
+                .iter()
+                .map(|key| {
+                    format!("  Evidence: {key}\n    No supported dependency declarations found\n")
+                })
+                .collect();
+            format!(
+                concat!(
+                    "<ok.rs>\nold source\n</ok.rs>\n\n{}",
+                    "  Project: \"project\"\n",
+                    "  Project types: \n  Detected languages: \n",
+                    "  Selected: 1; emitted bodies: 1; aliases: 0; selected not delivered: 0\n",
+                    "  \"ok.rs\" — supplied Full source (whole-file selection)\n",
+                    "    {} — unselected; not supplied\n",
+                    "    {} — unselected; not supplied\n",
+                    "  Manifest declarations only (not resolved; other ecosystems unsupported):\n",
+                    "{}{}{}"
+                ),
+                START, first, second, declarations, END, FOOTER
+            )
+        };
+        let replace = || write_folder_tags(&root, &valid_exts(), false, &[], &destination);
+        for evidence in [
+            &[first.as_str(), first.as_str()],
+            &[second.as_str(), first.as_str()],
+        ] {
+            let malformed = package(evidence);
+            fs::write(&destination, &malformed)?;
+            assert!(verified_wrapper(malformed.as_bytes()));
+            assert!(!replaceable_wrapper(malformed.as_bytes()));
+            assert!(replace()
+                .unwrap_err()
+                .to_string()
+                .contains("not a verified wrapper artifact"));
+            assert_eq!(fs::read(&destination)?, malformed.as_bytes());
+        }
+        let ordered = package(&[&first, &second]);
+        assert!(replaceable_wrapper(ordered.as_bytes()));
+        fs::write(&destination, ordered)?;
+        assert_eq!(replace()?.files_written, 1);
+        assert!(fs::read_to_string(destination)?.contains("fresh source"));
+        Ok(())
     }
 
     fn valid_exts() -> Vec<String> {

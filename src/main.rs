@@ -1,6 +1,7 @@
 //! Native GUI and CLI dispatch; both export through the shared generation engine.
 mod app_controller;
 mod app_job;
+mod assembled_preview;
 mod catalog;
 mod catalog_job;
 mod catalog_policy;
@@ -8,6 +9,7 @@ mod cli;
 mod context;
 mod detail_transform;
 mod detection;
+mod duplicates;
 mod file_ops;
 mod filetypes;
 mod generation;
@@ -16,6 +18,7 @@ mod preferences;
 mod presets;
 mod preview_job;
 mod profiles;
+mod project_summary;
 mod publication;
 mod rust_syntax;
 mod search;

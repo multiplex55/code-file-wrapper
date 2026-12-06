@@ -3,7 +3,7 @@ use crate::{
     catalog::ResolvedRoot,
     context::{Cancellation, Progress, RelativeKey},
     file_ops::{is_link, source_path},
-    generation::{generate_with_progress, GenerationSummary, TagGenerationRequest},
+    generation::{generate_with_progress, GenerationSummary, PackageOptions, TagGenerationRequest},
     preferences::same_path,
 };
 use std::{
@@ -95,6 +95,7 @@ impl ExportJob {
         draft: u64,
         root: &ResolvedRoot,
         request: TagGenerationRequest,
+        package: PackageOptions,
         wake: Arc<dyn Fn() + Send + Sync>,
     ) -> io::Result<Self> {
         let stage = Arc::new(Mutex::new(ExportStage::Preparing));
@@ -111,6 +112,7 @@ impl ExportJob {
                 cancel,
                 |p| update(ExportStage::Engine(p)),
                 Some(identity),
+                Some(package),
                 || update(ExportStage::Copying),
             )
         })?;

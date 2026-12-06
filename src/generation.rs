@@ -21,7 +21,8 @@ use crate::file_ops::{
     FOOTER,
 };
 use crate::publication::{
-    fingerprint, inspect, Destination, DirectoryChain, Fingerprint, Stamp, TEMP_PREFIX,
+    fingerprint, fingerprint_checked, inspect, read_chunks, Destination, DirectoryChain,
+    Fingerprint, PreviewBudget, Stamp, TEMP_PREFIX,
 };
 use crate::utils::copy_to_clipboard;
 use sha2::{Digest, Sha256};
@@ -30,6 +31,7 @@ use std::io::{self, BufWriter, Error, ErrorKind, Read, Write};
 #[cfg(test)]
 use std::path::Path;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 /// Request data needed to generate a tagged output file.
 #[derive(Debug, Clone)]
@@ -60,6 +62,17 @@ pub(crate) struct ExportPlan {
     destination: Destination,
     output_path: PathBuf,
     instructions: String,
+    package: Option<PackageOptions>,
+    preview_budget: Option<PreviewBudget>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct PackageOptions {
+    pub mode: crate::project_summary::Mode,
+    pub facts: Arc<crate::project_summary::CatalogFacts>,
+    pub detect_duplicates: bool,
+    pub omit_duplicates: bool,
+    pub representatives: std::collections::BTreeSet<RelativeKey>,
 }
 
 #[cfg(test)]
@@ -73,10 +86,20 @@ impl ExportPlan {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn prepare_plan(
     request: &TagGenerationRequest,
     cancel: &Cancellation,
+    progress: impl FnMut(Progress),
+) -> io::Result<ExportPlan> {
+    prepare_plan_with_budget(request, cancel, progress, None)
+}
+
+fn prepare_plan_with_budget(
+    request: &TagGenerationRequest,
+    cancel: &Cancellation,
     mut progress: impl FnMut(Progress),
+    preview_budget: Option<PreviewBudget>,
 ) -> io::Result<ExportPlan> {
     cancel.check()?;
     let root = request.root_dir.canonicalize().map_err(|err| {
@@ -96,7 +119,11 @@ pub(crate) fn prepare_plan(
         ));
     }
     let root_chain = DirectoryChain::capture(&root)?;
-    let destination = Destination::classify(&root_chain, &request.output_path)?;
+    let destination = Destination::classify(
+        &root_chain,
+        &request.output_path,
+        preview_budget.as_ref().map(|b| (cancel, b)),
+    )?;
     let mut entries = BTreeMap::new();
     let mut annotate_original_lines = false;
     let legacy_recursive = match &request.selection {
@@ -210,6 +237,8 @@ pub(crate) fn prepare_plan(
             request.preset_texts.iter().map(String::as_str),
             &request.additional_commands,
         ),
+        package: None,
+        preview_budget,
     })
 }
 
@@ -231,11 +260,99 @@ pub(crate) struct PackageDetail {
     pub before: SourceSize,
     pub after: SourceSize,
     pub overhead_bytes: usize,
+    pub aliases: BTreeMap<RelativeKey, RelativeKey>,
+    pub skips: BTreeMap<RelativeKey, &'static str>,
+    pub duplicate_groups: Vec<Vec<RelativeKey>>,
+    pub selected: usize,
+    pub package_bytes: usize,
+    pub package_hash: Fingerprint,
+    pub manifest_evidence_capped: bool,
 }
 
 /// Generates tagged output for a request without displaying GUI dialogs.
 pub fn generate_tag_output(request: TagGenerationRequest) -> io::Result<GenerationSummary> {
-    generate_with_progress(request, &Cancellation::default(), |_| {}, None, || {})
+    generate_with_progress(request, &Cancellation::default(), |_| {}, None, None, || {})
+}
+
+pub(crate) fn prepare_bound_plan(
+    request: &TagGenerationRequest,
+    cancel: &Cancellation,
+    progress: impl FnMut(Progress),
+    expected_root: Option<crate::publication::Identity>,
+    package: Option<PackageOptions>,
+) -> io::Result<ExportPlan> {
+    prepare_bound(request, cancel, progress, expected_root, package, None)
+}
+
+pub(crate) fn prepare_preview_plan(
+    request: &TagGenerationRequest,
+    cancel: &Cancellation,
+    expected_root: crate::publication::Identity,
+    package: PackageOptions,
+) -> io::Result<ExportPlan> {
+    let SelectionPolicy::Explicit { files, .. } = &request.selection else {
+        return Err(Error::new(
+            ErrorKind::InvalidInput,
+            "preview requires an explicit selection",
+        ));
+    };
+    if files.len() > 20_000 || package.facts.rows.len() > 100_000 {
+        return Err(PreviewBudget::limit(
+            "selection or catalog exceeds the preview work limit",
+        ));
+    }
+    let instruction_bytes = request
+        .preset_texts
+        .iter()
+        .fold(request.additional_commands.len(), |n, text| {
+            n.saturating_add(text.len()).saturating_add(2)
+        });
+    if instruction_bytes > 8 * 1024 * 1024 {
+        return Err(PreviewBudget::limit(
+            "instructions exceed the 8 MiB preview work limit",
+        ));
+    }
+    let mut ranges = 0usize;
+    for selection in files {
+        cancel.check()?;
+        if let Coverage::Excerpts { lines, .. } = &selection.coverage {
+            ranges = ranges.saturating_add(lines.len());
+            if ranges > 50_000 {
+                return Err(PreviewBudget::limit(
+                    "excerpt ranges exceed the preview work limit",
+                ));
+            }
+        }
+    }
+    prepare_bound(
+        request,
+        cancel,
+        |_| {},
+        Some(expected_root),
+        Some(package),
+        Some(PreviewBudget::new()),
+    )
+}
+
+fn prepare_bound(
+    request: &TagGenerationRequest,
+    cancel: &Cancellation,
+    progress: impl FnMut(Progress),
+    expected_root: Option<crate::publication::Identity>,
+    package: Option<PackageOptions>,
+    preview_budget: Option<PreviewBudget>,
+) -> io::Result<ExportPlan> {
+    let mut plan = prepare_plan_with_budget(request, cancel, progress, preview_budget)?;
+    if expected_root.is_some_and(|id| id != plan.root_chain.leaf()) {
+        return Err(Error::other(
+            "project directory changed; reload it before exporting",
+        ));
+    }
+    if expected_root.is_some() {
+        plan.output_path = plan.destination.path().to_owned();
+    }
+    plan.package = package;
+    Ok(plan)
 }
 
 /// GUI and CLI share the same planner and publication path. A GUI snapshot
@@ -245,17 +362,10 @@ pub(crate) fn generate_with_progress(
     cancel: &Cancellation,
     mut progress: impl FnMut(Progress),
     expected_root: Option<crate::publication::Identity>,
+    package: Option<PackageOptions>,
     copying: impl FnOnce(),
 ) -> io::Result<GenerationSummary> {
-    let mut plan = prepare_plan(&request, cancel, &mut progress)?;
-    if expected_root.is_some_and(|id| id != plan.root_chain.leaf()) {
-        return Err(Error::other(
-            "project directory changed; reload it before exporting",
-        ));
-    }
-    if expected_root.is_some() {
-        plan.output_path = plan.destination.path().to_owned();
-    }
+    let plan = prepare_bound_plan(&request, cancel, &mut progress, expected_root, package)?;
     let mut result = publish_plan(plan, cancel, progress, |_| Ok(()))?;
     if request.copy_to_clipboard {
         copying();
@@ -319,23 +429,10 @@ fn publish_plan(
     let finalized = inspect(temporary.file())?;
     progress(Progress::Publishing);
     boundary(Boundary::Publish)?;
-    plan.root_chain.check()?;
-    for (key, stamp, digest) in &rendered.sources {
-        cancel.check()?;
-        let mut file = plan.root_chain.open_source(&plan.root, key)?;
-        if inspect(&file)? != *stamp
-            || fingerprint(&mut file)? != *digest
-            || inspect(&file)? != *stamp
-            || inspect(&plan.root_chain.open_source(&plan.root, key)?)? != *stamp
-        {
-            return Err(Error::other(format!(
-                "source {:?} changed; refresh and retry",
-                key.as_path()
-            )));
-        }
-    }
+    verify_sources(&plan, &rendered, cancel)?;
     let counts = rendered.counts;
-    let detail = rendered.detail;
+    let mut detail = rendered.detail;
+    detail.package_hash = expected_bytes;
     plan.destination
         .publish(temporary, finalized, expected_bytes, cancel, || {
             boundary(Boundary::VerifyTemporary)
@@ -349,6 +446,29 @@ fn publish_plan(
         clipboard: SecondaryStatus::NotRequested,
         detail,
     })
+}
+
+pub(crate) fn verify_sources(
+    plan: &ExportPlan,
+    rendered: &Rendered<'_>,
+    cancel: &Cancellation,
+) -> io::Result<()> {
+    plan.root_chain.check()?;
+    for (key, stamp, digest) in &rendered.sources {
+        cancel.check()?;
+        let mut file = plan.root_chain.open_source(&plan.root, key)?;
+        if inspect(&file)? != *stamp
+            || fingerprint_checked(&mut file, cancel, plan.preview_budget.as_ref())? != *digest
+            || inspect(&file)? != *stamp
+            || inspect(&plan.root_chain.open_source(&plan.root, key)?)? != *stamp
+        {
+            return Err(Error::other(format!(
+                "source {:?} changed; refresh and retry",
+                key.as_path()
+            )));
+        }
+    }
+    Ok(())
 }
 
 #[derive(Debug)]
@@ -369,13 +489,123 @@ fn excerpt_error(key: &RelativeKey, cause: impl std::fmt::Display) -> Error {
 /// discard a partial stream on error.
 pub(crate) fn render_plan<'a>(
     plan: &'a ExportPlan,
-    mut output: impl Write,
+    output: impl Write,
     cancel: &Cancellation,
     mut progress: impl FnMut(Progress),
 ) -> io::Result<Rendered<'a>> {
+    let omit = plan
+        .package
+        .as_ref()
+        .filter(|p| p.detect_duplicates && p.omit_duplicates);
+    let mut analysis = None;
+    let mut aliases = BTreeMap::new();
+    if let Some(options) = omit {
+        let first = render_pass(
+            plan,
+            io::sink(),
+            cancel,
+            &mut progress,
+            None,
+            BTreeMap::new(),
+            true,
+        )?;
+        for group in &first.detail.duplicate_groups {
+            let mut classes: Vec<Vec<&RelativeKey>> = Vec::new();
+            for key in group {
+                cancel.check()?;
+                let rep = &plan.entries[key];
+                let mut matching = None;
+                for class in &mut classes {
+                    cancel.check()?;
+                    if let Some(budget) = &plan.preview_budget {
+                        budget.charge(64)?;
+                    }
+                    let other = class[0];
+                    // Identical originals plus identical coverage and transform
+                    // dispatch produce the same source fragments. Original-line
+                    // annotations are plan-wide; per-path labels differ by
+                    // design and the alias record supplies that identity.
+                    if plan.entries[other] == *rep
+                        && (!rep.detail.requires_rust()
+                            || detail_transform::supports_rust(key.as_path())
+                                == detail_transform::supports_rust(other.as_path()))
+                        && first.detail.files[key].actual == first.detail.files[other].actual
+                        && first.detail.files[key].fallback == first.detail.files[other].fallback
+                    {
+                        matching = Some(class);
+                        break;
+                    }
+                }
+                if let Some(class) = matching {
+                    class.push(key);
+                } else {
+                    classes.push(vec![key]);
+                }
+            }
+            for group in classes {
+                let representative = group
+                    .iter()
+                    .copied()
+                    .find(|k| options.representatives.contains(*k))
+                    .unwrap_or(group[0]);
+                for key in group.into_iter().filter(|k| *k != representative) {
+                    aliases.insert(key.clone(), representative.clone());
+                }
+            }
+        }
+        analysis = Some(first);
+    }
+    render_pass(
+        plan,
+        output,
+        cancel,
+        progress,
+        analysis.as_ref(),
+        aliases,
+        false,
+    )
+}
+
+struct ByteCounter<W>(W, usize);
+
+impl<W: Write> Write for ByteCounter<W> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        let n = self.0.write(bytes)?;
+        self.1 += n;
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.0.flush()
+    }
+}
+
+fn render_pass<'a>(
+    plan: &'a ExportPlan,
+    output: impl Write,
+    cancel: &Cancellation,
+    mut progress: impl FnMut(Progress),
+    analysis: Option<&Rendered<'a>>,
+    aliases: BTreeMap<RelativeKey, RelativeKey>,
+    prepass: bool,
+) -> io::Result<Rendered<'a>> {
+    let mut output = ByteCounter(output, 0);
     let mut counts = WriteFolderTagsSummary::default();
     let mut sources = Vec::new();
-    let mut detail = PackageDetail::default();
+    let mut detail = PackageDetail {
+        selected: plan.entries.len(),
+        aliases,
+        ..Default::default()
+    };
+    let mut candidates: BTreeMap<(Fingerprint, usize), Vec<(Stamp, Vec<&RelativeKey>)>> =
+        BTreeMap::new();
+    let mut manifests = BTreeMap::new();
+    let budget = plan.preview_budget.as_ref();
+    let record_skip = |detail: &mut PackageDetail, key: &RelativeKey, reason| {
+        if plan.package.is_some() {
+            detail.skips.insert(key.clone(), reason);
+        }
+    };
     for (index, (key, representation)) in plan.entries.iter().enumerate() {
         progress(Progress::Rendering {
             processed: index,
@@ -389,6 +619,7 @@ pub(crate) fn render_plan<'a>(
             }
             counts.files_skipped += 1;
             counts.skipped_non_utf8_paths += 1;
+            record_skip(&mut detail, key, "path is not UTF-8");
             eprintln!("Skipping non-UTF-8 path {:?}", key.as_path());
             continue;
         };
@@ -401,6 +632,7 @@ pub(crate) fn render_plan<'a>(
             if excerpt {
                 return Err(excerpt_error(key, "temporary artifact path"));
             }
+            record_skip(&mut detail, key, "temporary artifact");
             continue;
         }
         let mut file = match plan.root_chain.open_source(&plan.root, key) {
@@ -408,6 +640,7 @@ pub(crate) fn render_plan<'a>(
             Err(err) if excerpt => return Err(excerpt_error(key, err)),
             Err(err) if err.kind() != ErrorKind::InvalidInput => {
                 counts.files_skipped += 1;
+                record_skip(&mut detail, key, "source unavailable or read failed");
                 eprintln!("Skipping {:?}: {err}", key.as_path());
                 continue;
             }
@@ -427,14 +660,24 @@ pub(crate) fn render_plan<'a>(
             ));
         }
         plan.destination.check_source(stamp)?;
-        let mut contents = String::new();
+        if let Some(budget) = budget {
+            budget.check_file(stamp)?;
+        }
+        let mut contents = Vec::new();
+        let mut append = |chunk: &[u8]| contents.extend_from_slice(chunk);
         let read = if excerpt {
-            (&mut file)
-                .take((crate::search::RETRY_LIMIT + 1) as u64)
-                .read_to_string(&mut contents)
+            read_chunks(
+                (&mut file).take((crate::search::RETRY_LIMIT + 1) as u64),
+                cancel,
+                budget,
+                &mut append,
+            )
         } else {
-            file.read_to_string(&mut contents)
-        };
+            read_chunks(&mut file, cancel, budget, &mut append)
+        }
+        .and_then(|()| {
+            String::from_utf8(contents).map_err(|error| Error::new(ErrorKind::InvalidData, error))
+        });
         if inspect(&file)? != stamp
             || inspect(&plan.root_chain.open_source(&plan.root, key)?)? != stamp
         {
@@ -443,22 +686,40 @@ pub(crate) fn render_plan<'a>(
                 key.as_path()
             )));
         }
-        if let Err(err) = read {
-            if excerpt {
-                return Err(excerpt_error(key, err));
+        let contents = match read {
+            Ok(contents) => contents,
+            Err(err) => {
+                if err.kind() == ErrorKind::Interrupted
+                    || (budget.is_some() && err.kind() == ErrorKind::FileTooLarge)
+                {
+                    return Err(err);
+                }
+                if excerpt {
+                    return Err(excerpt_error(key, err));
+                }
+                counts.files_skipped += 1;
+                counts.skipped_non_utf8_files += usize::from(err.kind() == ErrorKind::InvalidData);
+                record_skip(
+                    &mut detail,
+                    key,
+                    if err.kind() == ErrorKind::InvalidData {
+                        "unsupported encoding"
+                    } else {
+                        "read failure"
+                    },
+                );
+                eprintln!("Skipping {:?}: {err}", key.as_path());
+                continue;
             }
-            counts.files_skipped += 1;
-            counts.skipped_non_utf8_files += usize::from(err.kind() == ErrorKind::InvalidData);
-            eprintln!("Skipping {:?}: {err}", key.as_path());
-            continue;
-        }
+        };
         if verified_wrapper(contents.as_bytes()) {
             if excerpt {
                 return Err(excerpt_error(key, "source is a wrapper artifact"));
             }
+            record_skip(&mut detail, key, "prior wrapper artifact");
             continue;
         }
-        let digest = fingerprint(contents.as_bytes())?;
+        let digest = fingerprint_checked(contents.as_bytes(), cancel, None)?;
         if let Coverage::Excerpts { revision, .. } = &representation.coverage {
             if contents.len() > crate::search::RETRY_LIMIT
                 || contents.contains('\0')
@@ -469,6 +730,43 @@ pub(crate) fn render_plan<'a>(
                     "original bytes do not match the stored fingerprint",
                 ));
             }
+        }
+        if analysis.is_none() && plan.package.as_ref().is_some_and(|p| p.detect_duplicates) {
+            let bucket = candidates.entry((digest, contents.len())).or_default();
+            let mut found = None;
+            for (index, (expected, group)) in bucket.iter().enumerate() {
+                let mut previous = plan.root_chain.open_source(&plan.root, group[0])?;
+                if inspect(&previous)? != *expected {
+                    return Err(Error::other(
+                        "duplicate candidate changed; refresh and retry",
+                    ));
+                }
+                let equal = crate::duplicates::equal(
+                    contents.as_bytes(),
+                    &mut previous,
+                    contents.len(),
+                    cancel,
+                    |bytes| budget.map_or(Ok(()), |b| b.charge(bytes)),
+                )?;
+                if inspect(&previous)? != *expected {
+                    return Err(Error::other(
+                        "duplicate candidate changed during comparison; refresh and retry",
+                    ));
+                }
+                if equal {
+                    found = Some(index);
+                    break;
+                }
+            }
+            if let Some(index) = found {
+                bucket[index].1.push(key);
+            } else {
+                bucket.push((stamp, vec![key]));
+            }
+        }
+        sources.push((key, stamp, digest));
+        if detail.aliases.contains_key(key) {
+            continue;
         }
         let rendered;
         let frame_bytes = 2 * tag.len() + "<>\n\n</>\n\n".len();
@@ -495,6 +793,16 @@ pub(crate) fn render_plan<'a>(
                     excerpt_error(key, error)
                 }
             })?;
+            if prepass {
+                detail.before.bytes += file.stats.before.bytes;
+                detail.before.lines += file.stats.before.lines;
+                detail.files.insert(key.clone(), file.stats);
+                counts.files_written += 1;
+                continue;
+            }
+            if budget.is_some() {
+                file.check_preview_size(plan.annotate_original_lines, cancel)?;
+            }
             rendered = file.render(&contents, plan.annotate_original_lines, cancel)?;
             file.stats.overhead_bytes = rendered.len() - file.stats.after.bytes + frame_bytes;
             detail.overhead_bytes += file.stats.overhead_bytes;
@@ -516,14 +824,70 @@ pub(crate) fn render_plan<'a>(
         }
         writeln!(output, "<{tag}>\n{body}\n</{tag}>\n")?;
         counts.files_written += 1;
-        sources.push((key, stamp, digest));
     }
     cancel.check()?;
+    if let Some(analysis) = analysis {
+        if sources != analysis.sources {
+            return Err(Error::other(
+                "selected sources changed during duplicate analysis; refresh and retry",
+            ));
+        }
+        detail.duplicate_groups = analysis.detail.duplicate_groups.clone();
+        detail.before = analysis.detail.before;
+    } else {
+        detail.duplicate_groups = candidates
+            .into_values()
+            .flatten()
+            .map(|(_, group)| group)
+            .filter(|group| group.len() > 1)
+            .map(|group| group.into_iter().cloned().collect())
+            .collect();
+        detail.duplicate_groups.sort();
+    }
     if plan.legacy_recursive.is_none() && counts.files_written == 0 {
         return Err(Error::new(
             ErrorKind::InvalidInput,
             "explicit selection has no usable files",
         ));
+    }
+    if let Some(options) = plan.package.as_ref().filter(|_| !prepass) {
+        if options.mode == crate::project_summary::Mode::Detailed {
+            let (rows, capped) = crate::project_summary::manifest_rows(&options.facts, cancel)?;
+            for row in rows {
+                let Some(name @ ("Cargo.toml" | "package.json")) =
+                    row.key.as_path().file_name().and_then(|s| s.to_str())
+                else {
+                    continue;
+                };
+                cancel.check()?;
+                let declarations = match read_manifest(plan, &row.key, name, &mut sources, cancel) {
+                    Ok(declarations) => declarations,
+                    Err(error)
+                        if error.kind() == ErrorKind::Interrupted
+                            || (budget.is_some() && error.kind() == ErrorKind::FileTooLarge) =>
+                    {
+                        return Err(error)
+                    }
+                    Err(_) => vec![
+                        "Dependency declarations unavailable (unreadable, changed or oversized)"
+                            .into(),
+                    ],
+                };
+                manifests.insert(row.key.clone(), declarations);
+            }
+            detail.manifest_evidence_capped = capped;
+        }
+        let start = output.1;
+        crate::project_summary::write(
+            &mut output,
+            options,
+            plan.root.file_name(),
+            &plan.entries,
+            &manifests,
+            &detail,
+            cancel,
+        )?;
+        detail.overhead_bytes += output.1 - start;
     }
     output.write_all(FOOTER.as_bytes())?;
     detail.overhead_bytes += FOOTER.len();
@@ -531,11 +895,54 @@ pub(crate) fn render_plan<'a>(
         writeln!(output, "\n[Additional Commands]\n{}\n", plan.instructions)?;
         detail.overhead_bytes += "\n[Additional Commands]\n\n\n".len() + plan.instructions.len();
     }
+    detail.package_bytes = output.1;
     Ok(Rendered {
         counts,
         sources,
         detail,
     })
+}
+
+fn read_manifest<'a>(
+    plan: &ExportPlan,
+    key: &'a RelativeKey,
+    name: &str,
+    sources: &mut Vec<(&'a RelativeKey, Stamp, Fingerprint)>,
+    cancel: &Cancellation,
+) -> io::Result<Vec<String>> {
+    cancel.check()?;
+    let mut file = plan.root_chain.open_source(&plan.root, key)?;
+    let stamp = inspect(&file)?;
+    if stamp.links != 1
+        || key
+            .as_path()
+            .ancestors()
+            .any(crate::catalog_policy::protected)
+    {
+        return Err(Error::other("protected or aliased manifest"));
+    }
+    plan.destination.check_source(stamp)?;
+    let limit = crate::project_summary::MANIFEST_LIMIT;
+    let mut bytes = Vec::new();
+    read_chunks(
+        (&mut file).take((limit + 1) as u64),
+        cancel,
+        plan.preview_budget.as_ref(),
+        |chunk| bytes.extend_from_slice(chunk),
+    )?;
+    let text =
+        String::from_utf8(bytes).map_err(|error| Error::new(ErrorKind::InvalidData, error))?;
+    if text.len() > limit
+        || inspect(&file)? != stamp
+        || inspect(&plan.root_chain.open_source(&plan.root, key)?)? != stamp
+        || verified_wrapper(text.as_bytes())
+    {
+        return Err(Error::other(
+            "manifest is oversized, changed or a wrapper artifact",
+        ));
+    }
+    sources.push((key, stamp, fingerprint(text.as_bytes())?));
+    Ok(crate::project_summary::declarations(name, &text))
 }
 
 fn combine_additional_commands<'a>(
@@ -592,6 +999,251 @@ mod tests {
             coverage: Coverage::Full,
             detail: None,
         }
+    }
+
+    fn package_fixture(mode: crate::project_summary::Mode) -> PackageOptions {
+        use crate::catalog::{Entry, EntryKind, EntryState};
+        let rows = [
+            ("a.rs", EntryState::Admitted, EntryKind::File),
+            ("b.rs", EntryState::Admitted, EntryKind::File),
+            ("c.rs", EntryState::Admitted, EntryKind::File),
+            ("Cargo.toml", EntryState::Admitted, EntryKind::File),
+            ("package.json", EntryState::Admitted, EntryKind::File),
+            ("node_modules", EntryState::Pruned, EntryKind::Directory),
+            ("bad.rs", EntryState::Admitted, EntryKind::File),
+        ]
+        .into_iter()
+        .map(|(name, state, kind)| Entry {
+            key: selected(name).key,
+            kind,
+            state,
+            reason: crate::catalog_policy::Reason::Ordinary,
+            bytes: None,
+            modified: None,
+            identity: None,
+            detection: Default::default(),
+        })
+        .collect();
+        PackageOptions {
+            mode,
+            facts: Arc::new(crate::project_summary::CatalogFacts {
+                rows,
+                detection: Default::default(),
+            }),
+            detect_duplicates: true,
+            omit_duplicates: false,
+            representatives: Default::default(),
+        }
+    }
+
+    #[test]
+    fn summary_modes_and_paged_preview_equal_safe_export() -> io::Result<()> {
+        use crate::project_summary::{Mode, START};
+        let dir = tempdir()?;
+        let root = dir.path().canonicalize()?;
+        let output = root.join("out.txt");
+        fs::write(root.join("a.rs"), "fn a() {}\r\n")?;
+        fs::write(root.join("bad.rs"), [0xff])?;
+        fs::write(root.join("Cargo.toml"), "[dependencies]\nhere = { path = '/not-in-metadata' }\n[workspace.dependencies]\nserde = '1'")?;
+        fs::write(
+            root.join("package.json"),
+            r#"{"dependencies":{"tool":"workspace:*","sample":"syntheticOpaqueOnlyValue"}}"#,
+        )?;
+        let mut request = request(root.clone(), output.clone());
+        request.selection = SelectionPolicy::Explicit {
+            files: vec![selected("a.rs"), selected("bad.rs")],
+            default_detail: Detail::Full,
+            annotate_original_lines: true,
+        };
+        request.additional_commands = "Synthetic instruction".into();
+        let cancel = Cancellation::default();
+        let identity = DirectoryChain::capture(&root)?.leaf();
+        for mode in Mode::ALL {
+            let options = package_fixture(mode);
+            let preview = crate::assembled_preview::load(
+                request.clone(),
+                options.clone(),
+                identity,
+                &cancel,
+            )?;
+            let plan =
+                prepare_bound_plan(&request, &cancel, |_| {}, Some(identity), Some(options))?;
+            let mut stream = Vec::new();
+            let frozen = render_plan(&plan, &mut stream, &cancel, |_| {})?;
+            assert_eq!(frozen.detail.package_bytes, preview.total_bytes);
+            let saved = publish_plan(plan, &cancel, |_| {}, |_| Ok(()))?;
+            let exported = fs::read_to_string(&output)?;
+            assert_eq!(preview.pages.concat(), exported);
+            assert_eq!(stream, exported.as_bytes());
+            assert_eq!(preview.skipped, 1);
+            assert!(verified_wrapper(exported.as_bytes()));
+            assert!(
+                crate::file_ops::replaceable_wrapper(exported.as_bytes()),
+                "{mode:?}: {exported:?}"
+            );
+            assert!(!exported.contains("syntheticOpaqueOnlyValue"));
+            assert_eq!(saved.detail.selected, 2);
+            assert_eq!(saved.counts.files_written, 1);
+            assert_eq!(exported.contains(START), mode != Mode::Disabled);
+            assert_eq!(
+                exported.contains("Included: \"a.rs\""),
+                mode == Mode::Compact
+            );
+            assert_eq!(
+                exported.contains("descendant contents and count unknown"),
+                matches!(mode, Mode::Standard | Mode::Detailed)
+            );
+            assert_eq!(
+                exported.contains("selected; skipped / not supplied"),
+                matches!(mode, Mode::Standard | Mode::Detailed)
+            );
+            assert_eq!(
+                exported.contains("path declaration (unresolved)"),
+                mode == Mode::Detailed
+            );
+            assert_eq!(
+                exported.contains("workspace declaration (unresolved)"),
+                mode == Mode::Detailed
+            );
+            assert!(!exported.contains("/not-in-metadata"));
+            assert!(!exported.contains(&*root.to_string_lossy()));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn exact_aliases_require_equivalent_coverage_and_selected_representative() -> io::Result<()> {
+        let dir = tempdir()?;
+        let root = dir.path().canonicalize()?;
+        let output = root.join("out.txt");
+        let bytes = b"fn a() {}\r\nfn b() {}\r\n";
+        for name in ["a.rs", "b.rs", "c.rs", "d.rs", "e.txt", "unselected.rs"] {
+            fs::write(root.join(name), bytes)?;
+        }
+        let mut excerpt = selected("c.rs");
+        excerpt.coverage = Coverage::Excerpts {
+            revision: ContentRevision(fingerprint(&bytes[..])?),
+            lines: vec![crate::source_span::range(1, 1)],
+        };
+        let mut outline = selected("d.rs");
+        outline.detail = Some(Detail::Outline);
+        let mut fallback = selected("e.txt");
+        fallback.detail = Some(Detail::Outline);
+        let mut request = request(root.clone(), output.clone());
+        request.selection = SelectionPolicy::Explicit {
+            files: vec![
+                selected("a.rs"),
+                selected("b.rs"),
+                excerpt,
+                outline,
+                fallback,
+            ],
+            default_detail: Detail::Full,
+            annotate_original_lines: false,
+        };
+        let cancel = Cancellation::default();
+        let identity = DirectoryChain::capture(&root)?.leaf();
+        let mut options = package_fixture(crate::project_summary::Mode::Disabled);
+        let detection_only = generate_with_progress(
+            request.clone(),
+            &cancel,
+            |_| {},
+            Some(identity),
+            Some(options.clone()),
+            || {},
+        )?;
+        assert_eq!(detection_only.counts.files_written, 5);
+        assert!(detection_only.detail.aliases.is_empty());
+        options.omit_duplicates = true;
+        options.representatives = [selected("b.rs").key, selected("unselected.rs").key]
+            .into_iter()
+            .collect();
+        let generate = || {
+            generate_with_progress(
+                request.clone(),
+                &cancel,
+                |_| {},
+                Some(identity),
+                Some(options.clone()),
+                || {},
+            )
+        };
+        let first = generate()?;
+        assert_eq!(
+            first.detail.duplicate_groups,
+            vec![vec![
+                selected("a.rs").key,
+                selected("b.rs").key,
+                selected("c.rs").key,
+                selected("d.rs").key,
+                selected("e.txt").key,
+            ]]
+        );
+        assert_eq!(first.counts.files_written, 4);
+        assert!(first.detail.files[&selected("e.txt").key]
+            .fallback
+            .is_some());
+        assert_eq!(
+            first.detail.aliases,
+            BTreeMap::from([(selected("a.rs").key, selected("b.rs").key)])
+        );
+        let text = fs::read_to_string(&output)?;
+        assert!(text.contains("Alias \"a.rs\" -> \"b.rs\""));
+        assert!(crate::file_ops::replaceable_wrapper(text.as_bytes()));
+        assert!(text.contains("<b.rs>") && text.contains("<c.rs>"));
+        assert!(!text.contains("<a.rs>") && !text.contains("Project types:"));
+        fs::write(root.join("b.rs"), b"changed")?;
+        let second = generate()?;
+        assert!(second.detail.aliases.is_empty());
+        assert_eq!(second.counts.files_written, 5);
+        fs::write(root.join("c.rs"), b"stale excerpt")?;
+        let prior = fs::read(&output)?;
+        assert!(generate().unwrap_err().to_string().contains("stale"));
+        assert_eq!(fs::read(&output)?, prior);
+        Ok(())
+    }
+
+    #[test]
+    fn input_changed_between_duplicate_passes_does_not_publish() -> io::Result<()> {
+        let dir = tempdir()?;
+        let root = dir.path().canonicalize()?;
+        let output = root.join("out.txt");
+        fs::write(root.join("a.rs"), "original")?;
+        fs::write(root.join("b.rs"), "original")?;
+        let mut request = request(root.clone(), output.clone());
+        request.selection = SelectionPolicy::Explicit {
+            files: vec![selected("a.rs"), selected("b.rs")],
+            default_detail: Detail::Full,
+            annotate_original_lines: false,
+        };
+        generate_tag_output(request.clone())?;
+        let saved = fs::read(&output)?;
+        let cancel = Cancellation::default();
+        let mut options = package_fixture(crate::project_summary::Mode::Disabled);
+        options.omit_duplicates = true;
+        let mut starts = 0;
+        let error = generate_with_progress(
+            request,
+            &cancel,
+            |progress| {
+                if let Progress::Rendering { processed: 0, .. } = progress {
+                    starts += 1;
+                    if starts == 2 {
+                        fs::write(root.join("b.rs"), "different").unwrap();
+                    }
+                }
+            },
+            None,
+            Some(options),
+            || {},
+        )
+        .unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("changed during duplicate analysis"));
+        assert_eq!(fs::read(&output)?, saved);
+        assert_eq!(fs::read_dir(&root)?.count(), 3);
+        Ok(())
     }
 
     #[test]
@@ -895,6 +1547,31 @@ mod tests {
         );
         assert!(!output.exists());
 
+        Ok(())
+    }
+
+    #[test]
+    fn malformed_v1_metadata_never_authorizes_in_root_replacement() -> io::Result<()> {
+        use crate::project_summary::{END, START};
+        let temp = tempdir()?;
+        let root = temp.path();
+        fs::write(root.join("selected.rs"), "selected")?;
+        let output = root.join("output.txt");
+        for metadata in [
+            "  Project: arbitrary loose metadata\n",
+            "  Alias \"alias.rs\" -> \"absent.rs\"\n",
+            "  Alias \"selected.rs\" -> \"selected.rs\"\n",
+            "  Alias \"../escape.rs\" -> \"selected.rs\"\n",
+            "  Project: \"sample\"\n  Project types: \n  Detected languages: \n  Selected: 2; emitted bodies: 1; aliases: 1; selected not delivered: 0\n",
+            "  Project: \"sample\"\n  Project types: \n  Detected languages: \n  Selected: 1; emitted bodies: 1; aliases: 0; selected not delivered: 0\n  \"selected.rs\" — supplied Full source (whole-file selection)\n  \"../escape.rs\" — unselected; not supplied\n",
+        ] {
+            let fake = format!("<selected.rs>\nsource\n</selected.rs>\n\n{START}{metadata}{END}{FOOTER}");
+            fs::write(&output, &fake)?;
+            assert!(verified_wrapper(fake.as_bytes()), "old exclusion heuristic accepted {metadata}");
+            assert!(!crate::file_ops::replaceable_wrapper(fake.as_bytes()));
+            assert!(generate_tag_output(request(root.to_owned(), output.clone())).unwrap_err().to_string().contains("not a verified wrapper artifact"));
+            assert_eq!(fs::read_to_string(&output)?, fake);
+        }
         Ok(())
     }
 

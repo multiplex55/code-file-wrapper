@@ -508,6 +508,31 @@ fn push_source(
 }
 
 impl Representation {
+    pub(crate) fn check_preview_size(
+        &self,
+        annotate: bool,
+        cancel: &Cancellation,
+    ) -> io::Result<()> {
+        let mut upper = 0usize;
+        for fragment in &self.fragments {
+            cancel.check()?;
+            let bytes = match fragment {
+                Fragment::Source { bytes, lines } if annotate => bytes
+                    .len()
+                    .saturating_add((lines.last.get() - lines.first.get() + 1).saturating_mul(24)),
+                Fragment::Source { bytes, .. } => bytes.len(),
+                Fragment::Label(text) => text.len() + 2,
+            };
+            upper = upper.saturating_add(bytes);
+            if upper > 16 * 1024 * 1024 {
+                return Err(crate::publication::PreviewBudget::limit(
+                    "a rendered representation exceeds the 16 MiB preview work limit",
+                ));
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn render<'a>(
         &self,
         text: &'a str,

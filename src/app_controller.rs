@@ -92,6 +92,17 @@ pub(crate) struct Controller {
     file_detail: BTreeMap<RelativeKey, Detail>,
     directory_detail: BTreeMap<RelativeKey, Detail>,
     pub annotate_original_lines: bool,
+    pub summary_mode: crate::project_summary::Mode,
+    pub detect_duplicates: bool,
+    pub omit_duplicates: bool,
+    representatives: BTreeSet<RelativeKey>,
+    preview_job: Option<(
+        u64,
+        Revision,
+        Job<io::Result<crate::assembled_preview::Preview>>,
+    )>,
+    pub package_preview: Option<(u64, Revision, crate::assembled_preview::Preview)>,
+    pub package_preview_error: Option<String>,
     folder_rules: BTreeMap<RelativeKey, bool>,
     selected: BTreeSet<RelativeKey>,
     inherit: bool,
@@ -141,6 +152,13 @@ impl Controller {
             file_detail: BTreeMap::new(),
             directory_detail: BTreeMap::new(),
             annotate_original_lines: false,
+            summary_mode: Default::default(),
+            detect_duplicates: true,
+            omit_duplicates: false,
+            representatives: BTreeSet::new(),
+            preview_job: None,
+            package_preview: None,
+            package_preview_error: None,
             folder_rules: BTreeMap::new(),
             selected: BTreeSet::new(),
             inherit: true,
@@ -173,6 +191,9 @@ impl Controller {
 
     pub fn changed(&mut self) {
         self.draft += 1;
+        if let Some((_, _, job)) = &self.preview_job {
+            job.cancel.cancel();
+        }
     }
 
     pub fn is_scanning(&self) -> bool {
@@ -181,6 +202,9 @@ impl Controller {
 
     fn submit(&mut self, root: ScanRoot, output: &Path, only: Option<Vec<RelativeKey>>) {
         self.revision += 1;
+        if let Some((_, _, job)) = &self.preview_job {
+            job.cancel.cancel();
+        }
         self.search_catalog_epoch = self.search_catalog_epoch.saturating_add(1);
         if let Some((_, job)) = &self.drop_job {
             job.cancel.cancel();
@@ -311,6 +335,17 @@ impl Controller {
     /// Called once per frame; catalog worker bounds events and batch sizes.
     /// Returns a newly validated root for the path field and recent settings.
     pub fn poll(&mut self, output: &Path) -> Option<PathBuf> {
+        if let Some(result) = self.preview_job.as_ref().and_then(|(_, _, job)| job.poll()) {
+            let (draft, revision, _) = self.preview_job.take().unwrap();
+            if draft == self.draft && revision == self.revision {
+                match result.and_then(|r| r) {
+                    Ok(preview) => self.package_preview = Some((draft, revision, preview)),
+                    Err(error) => {
+                        self.package_preview_error = Some(format!("Preview failed: {error}"))
+                    }
+                }
+            }
+        }
         if let Some(result) = self.export.as_ref().and_then(|job| job.work.poll()) {
             let job = self.export.take().unwrap();
             self.finish_export(job.id, job.draft, result.and_then(|r| r));
@@ -357,6 +392,7 @@ impl Controller {
                     old.identity != root.identity || !same_path(&old.path, &root.path)
                 });
                 if different || only.is_some() {
+                    self.representatives.clear();
                     self.file_choices.clear();
                     self.search_choices.clear();
                     self.excerpts.clear();
@@ -1038,6 +1074,7 @@ impl Controller {
     pub fn can_export(&self, output: &Path) -> bool {
         !self.closing
             && self.export.is_none()
+            && self.preview_job.is_none()
             && self.scan.is_none()
             && self.drop_job.is_none()
             && self.complete
@@ -1070,8 +1107,34 @@ impl Controller {
             return;
         }
         let root = self.root.as_ref().unwrap();
-        let request = TagGenerationRequest {
-            root_dir: root.path.clone(),
+        let request = self.package_request(output, commands, preset_texts, copy);
+        let options = self.package_options();
+        self.export_id += 1;
+        match ExportJob::start(
+            self.export_id,
+            self.draft,
+            root,
+            request,
+            options,
+            self.wake.clone(),
+        ) {
+            Ok(job) => {
+                self.export = Some(job);
+                self.export_status = String::new();
+            }
+            Err(err) => self.export_status = format!("Cannot start export: {err}"),
+        }
+    }
+
+    fn package_request(
+        &self,
+        output: PathBuf,
+        commands: String,
+        preset_texts: Vec<String>,
+        copy: bool,
+    ) -> TagGenerationRequest {
+        TagGenerationRequest {
+            root_dir: self.root.as_ref().unwrap().path.clone(),
             selection: SelectionPolicy::Explicit {
                 default_detail: self.global_detail,
                 annotate_original_lines: self.annotate_original_lines,
@@ -1090,15 +1153,114 @@ impl Controller {
             preset_texts,
             copy_to_clipboard: copy,
             open_after: false,
-        };
-        self.export_id += 1;
-        match ExportJob::start(self.export_id, self.draft, root, request, self.wake.clone()) {
-            Ok(job) => {
-                self.export = Some(job);
-                self.export_status = String::new();
-            }
-            Err(err) => self.export_status = format!("Cannot start export: {err}"),
         }
+    }
+
+    fn package_options(&self) -> crate::generation::PackageOptions {
+        crate::generation::PackageOptions {
+            mode: self.summary_mode,
+            facts: Arc::new(crate::project_summary::CatalogFacts {
+                rows: if matches!(
+                    self.summary_mode,
+                    crate::project_summary::Mode::Standard | crate::project_summary::Mode::Detailed
+                ) {
+                    self.rows.clone()
+                } else {
+                    vec![]
+                },
+                detection: self.detection.clone(),
+            }),
+            detect_duplicates: self.detect_duplicates,
+            omit_duplicates: self.omit_duplicates,
+            representatives: self.representatives.clone(),
+        }
+    }
+
+    pub fn start_package_preview(
+        &mut self,
+        output: PathBuf,
+        commands: String,
+        presets: Vec<String>,
+    ) {
+        if !self.can_export(&output) {
+            return;
+        }
+        self.package_preview_error = None;
+        if self.catalog_output != output {
+            self.refresh(&output);
+            self.package_preview_error = Some(
+                "Destination changed; review the refreshed selection and request preview again."
+                    .into(),
+            );
+            return;
+        }
+        if let Some(key) = self.unavailable_excerpt() {
+            self.package_preview_error = Some(format!("Excerpt source {:?} is unavailable; restore and refresh it, or discard the unavailable selection.", key.as_path()));
+            return;
+        }
+        let root = self.root.as_ref().unwrap().identity;
+        let request = self.package_request(output, commands, presets, false);
+        let options = self.package_options();
+        match Job::start(self.wake.clone(), move |cancel| {
+            crate::assembled_preview::load(request, options, root, cancel)
+        }) {
+            Ok(job) => self.preview_job = Some((self.draft, self.revision, job)),
+            Err(err) => self.package_preview_error = Some(format!("Cannot start preview: {err}")),
+        }
+    }
+
+    pub fn preview_busy(&self) -> bool {
+        self.preview_job.is_some()
+    }
+
+    pub fn cancel_package_preview(&self) {
+        if let Some((_, _, job)) = &self.preview_job {
+            job.cancel.cancel();
+        }
+    }
+
+    pub fn preview_is_current(&self) -> bool {
+        self.package_preview_error.is_none()
+            && !self.preview_busy()
+            && self
+                .package_preview
+                .as_ref()
+                .is_some_and(|(draft, revision, _)| {
+                    *draft == self.draft && *revision == self.revision && !self.is_scanning()
+                })
+    }
+
+    pub fn duplicate_groups(&self) -> Option<(&[Vec<RelativeKey>], bool)> {
+        let preview = self
+            .package_preview
+            .as_ref()
+            .map(|(_, _, preview)| (preview.groups.as_slice(), self.preview_is_current()));
+        let saved = self.saved.as_ref().map(|saved| {
+            (
+                saved.summary.detail.duplicate_groups.as_slice(),
+                saved.draft == self.draft && !self.is_scanning(),
+            )
+        });
+        preview
+            .filter(|(_, current)| *current)
+            .or(saved.filter(|(_, current)| *current))
+            .or(preview)
+            .or(saved)
+    }
+
+    pub fn preferred_representative(&self, key: &RelativeKey) -> bool {
+        self.representatives.contains(key)
+    }
+
+    pub fn prefer_representative(&mut self, group: &[RelativeKey], key: RelativeKey) {
+        if !self.selected.contains(&key) || !group.contains(&key) {
+            return;
+        }
+        for member in group {
+            self.representatives.remove(member);
+        }
+        self.representatives.insert(key);
+        self.changed();
     }
 
     fn finish_export(&mut self, id: u64, draft: u64, result: io::Result<GenerationSummary>) {
@@ -1107,6 +1269,15 @@ impl Controller {
         }
         match result {
             Ok(summary) => {
+                if self.package_preview.as_ref().is_some_and(
+                    |(preview_draft, revision, preview)| {
+                        *preview_draft == draft
+                            && *revision == self.revision
+                            && preview.hash != summary.detail.package_hash
+                    },
+                ) {
+                    self.package_preview_error = Some("Current export bytes differ from this preview; inputs changed since it was rendered.".into());
+                }
                 self.artifacts.insert(summary.output_path.clone());
                 self.search_catalog_epoch = self.search_catalog_epoch.saturating_add(1);
                 self.saved = Some(Saved { draft, summary });
@@ -1121,6 +1292,7 @@ impl Controller {
 
     pub fn close(&mut self) {
         self.closing = true;
+        self.cancel_package_preview();
         self.cancel_scan();
         self.drop_job = None;
         if let Some(job) = &self.export {
@@ -1222,6 +1394,7 @@ mod tests {
                 if self.app.scan.is_none()
                     && self.app.drop_job.is_none()
                     && self.app.export.is_none()
+                    && !self.app.preview_busy()
                 {
                     break;
                 }
@@ -1472,6 +1645,38 @@ mod tests {
         f.settle();
         assert_eq!(f.app.export_status, "Export cancelled.");
         assert!(!f.output.exists());
+    }
+
+    #[test]
+    fn package_preview_does_not_publish_and_is_stale_after_source_or_draft_changes() {
+        let mut f = Fixture::new();
+        f.load();
+        assert_eq!(f.app.summary_mode, crate::project_summary::Mode::Standard);
+        assert!(f.app.detect_duplicates && !f.app.omit_duplicates);
+        f.app
+            .start_package_preview(f.output.clone(), String::new(), vec![]);
+        f.settle();
+        assert!(f.app.preview_is_current());
+        assert!(!f.output.exists());
+        f.app.changed();
+        assert!(!f.app.preview_is_current());
+        f.app
+            .start_package_preview(f.output.clone(), String::new(), vec![]);
+        f.settle();
+        fs::write(f.root.join("main.rs"), "fn main() { /* fresh bytes */ }").unwrap();
+        f.app
+            .generate(f.output.clone(), String::new(), vec![], false);
+        f.settle();
+        assert!(fs::read_to_string(&f.output)
+            .unwrap()
+            .contains("fresh bytes"));
+        assert!(!f.app.preview_is_current());
+        assert!(f
+            .app
+            .package_preview_error
+            .as_deref()
+            .unwrap()
+            .contains("inputs changed"));
     }
 
     #[test]

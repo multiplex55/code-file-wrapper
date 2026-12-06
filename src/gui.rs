@@ -44,6 +44,8 @@ pub(crate) struct ContextApp {
     compact_tab: CompactTab,
     center_tab: CenterTab,
     preview: PreviewState,
+    package_page: usize,
+    duplicate_group: usize,
     group_can_save: bool,
     group_save_status: Option<String>,
     preset_can_save: bool,
@@ -62,6 +64,8 @@ enum CompactTab {
     Files,
     Search,
     Preview,
+    Package,
+    Duplicates,
     Settings,
 }
 
@@ -70,6 +74,8 @@ enum CenterTab {
     Search,
     #[default]
     Preview,
+    Package,
+    Duplicates,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -165,6 +171,8 @@ impl ContextApp {
             compact_tab: CompactTab::Files,
             center_tab: CenterTab::Preview,
             preview: PreviewState::default(),
+            package_page: 0,
+            duplicate_group: 0,
             group_can_save: group_load.can_save,
             group_save_status: group_load.issue,
             preset_can_save: preset_load.can_save,
@@ -383,11 +391,29 @@ impl ContextApp {
             {
                 action = Some(true);
             }
-            ui.add_enabled(
-                false,
-                egui::Button::new("Package preview (available in M5)"),
-            )
-            .on_hover_text("The source preview is available now; assembled output preview is a later milestone.");
+            if ui
+                .add_enabled(ready, egui::Button::new("Preview package"))
+                .clicked()
+            {
+                let presets = self
+                    .preset
+                    .and_then(|i| self.presets.get(i))
+                    .map(|p| p.text.clone())
+                    .into_iter()
+                    .collect();
+                self.model
+                    .start_package_preview(output.clone(), self.commands.clone(), presets);
+                self.compact_tab = CompactTab::Package;
+                self.center_tab = CenterTab::Package;
+                self.package_page = 0;
+                self.duplicate_group = 0;
+            }
+            if self.model.preview_busy() {
+                ui.spinner();
+                if ui.button("Cancel preview").clicked() {
+                    self.model.cancel_package_preview();
+                }
+            }
             if ready
                 && shortcuts
                 && ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::Enter))
@@ -434,10 +460,16 @@ impl ContextApp {
         if let Some(saved) = &self.model.saved {
             let result = &saved.summary;
             ui.label(format!(
-                "Last saved: {} ({} files, {} skipped)",
+                "Last saved: {} ({} selected, {} bodies, {} aliases, {} not supplied; {})",
                 result.output_path.display(),
+                result.detail.selected,
                 result.counts.files_written,
-                result.counts.files_skipped
+                result.detail.aliases.len(),
+                result
+                    .detail
+                    .selected
+                    .saturating_sub(result.counts.files_written + result.detail.aliases.len()),
+                format_bytes(result.detail.package_bytes as u64)
             ));
             if saved.draft != self.model.draft {
                 ui.label("Draft differs from this export.");
@@ -459,6 +491,39 @@ impl ContextApp {
 
     fn settings(&mut self, ui: &mut egui::Ui) {
         ui.heading("Context settings");
+        let mut mode = self.model.summary_mode;
+        egui::ComboBox::from_label("Project summary")
+            .selected_text(mode.label())
+            .show_ui(ui, |ui| {
+                for option in crate::project_summary::Mode::ALL {
+                    ui.selectable_value(&mut mode, option, option.label());
+                }
+            });
+        if mode != self.model.summary_mode {
+            self.model.summary_mode = mode;
+            self.model.changed();
+        }
+        if ui
+            .checkbox(
+                &mut self.model.detect_duplicates,
+                "Analyze exact duplicates (selected files)",
+            )
+            .changed()
+        {
+            self.model.changed();
+        }
+        if ui
+            .add_enabled(
+                self.model.detect_duplicates,
+                egui::Checkbox::new(
+                    &mut self.model.omit_duplicates,
+                    "Omit equivalent duplicate bodies",
+                ),
+            )
+            .changed()
+        {
+            self.model.changed();
+        }
         let mut detail = self.model.global_detail();
         egui::ComboBox::from_label("Default detail")
             .selected_text(detail.label())
@@ -1363,6 +1428,137 @@ impl ContextApp {
         self.reconcile_tree_focus(ui.ctx(), rendered_widgets);
         self.sync_tree();
         self.sync_preview_target(ui.ctx());
+    }
+
+    fn package_view(&mut self, ui: &mut egui::Ui, duplicates: bool) {
+        ui.heading(if duplicates {
+            "Selected-file duplicate groups"
+        } else {
+            "Assembled package preview"
+        });
+        if let Some(error) = &self.model.package_preview_error {
+            ui.label(error);
+        }
+        if self.model.preview_busy() {
+            ui.label("Preparing a new snapshot…");
+        }
+        if duplicates {
+            self.duplicate_groups(ui);
+            return;
+        }
+        let Some((draft, revision, preview)) = &self.model.package_preview else {
+            ui.label("Use Preview package to render a snapshot and analyze selected files.");
+            return;
+        };
+        let current = self.model.preview_is_current();
+        if !current {
+            ui.colored_label(
+                ui.visuals().warn_fg_color,
+                "Stale snapshot; request a new preview.",
+            );
+        } else {
+            ui.label(format!("Draft {draft}, discovery revision {revision}. Export rereads disk; refresh after external edits."));
+        }
+        ui.label(format!(
+            "{} total bytes; {} previewed",
+            preview.total_bytes, preview.retained_bytes
+        ));
+        if preview.skipped > 0 {
+            ui.colored_label(
+                ui.visuals().warn_fg_color,
+                format!(
+                    "Partial package: {} selected inputs not supplied.",
+                    preview.skipped
+                ),
+            );
+        }
+        if preview.retained_bytes < preview.total_bytes {
+            ui.label("Preview capped; export writes the complete package.");
+        }
+        self.package_page = self.package_page.min(preview.pages.len().saturating_sub(1));
+        ui.horizontal(|ui| {
+            if ui
+                .add_enabled(self.package_page > 0, egui::Button::new("Previous"))
+                .clicked()
+            {
+                self.package_page -= 1;
+            }
+            ui.label(format!(
+                "Page {} / {}",
+                self.package_page + 1,
+                preview.pages.len()
+            ));
+            if ui
+                .add_enabled(
+                    self.package_page + 1 < preview.pages.len(),
+                    egui::Button::new("Next"),
+                )
+                .clicked()
+            {
+                self.package_page += 1;
+            }
+        });
+        if let Some(mut page) = preview.pages.get(self.package_page).map(String::as_str) {
+            egui::ScrollArea::both()
+                .id_salt(("package-page", self.package_page))
+                .show(ui, |ui| {
+                    ui.add(
+                        egui::TextEdit::multiline(&mut page)
+                            .font(egui::TextStyle::Monospace)
+                            .desired_width(f32::INFINITY),
+                    );
+                });
+        }
+    }
+
+    fn duplicate_groups(&mut self, ui: &mut egui::Ui) {
+        let Some((groups, current)) = self.model.duplicate_groups() else {
+            ui.label("Preview or generate a package to analyze selected files.");
+            return;
+        };
+        if !current {
+            ui.colored_label(
+                ui.visuals().warn_fg_color,
+                "Stale groups; preview or generate again.",
+            );
+        }
+        if groups.is_empty() {
+            ui.label("No verified duplicate groups in this snapshot (analysis must be enabled).");
+            return;
+        }
+        ui.label("Only selected, usable inputs are compared. Choose a preferred representative; different coverage or detail stays separate. Refresh after external edits.");
+        self.duplicate_group = self.duplicate_group.min(groups.len() - 1);
+        ui.add(
+            egui::Slider::new(&mut self.duplicate_group, 0..=groups.len() - 1).text("Group index"),
+        );
+        let group = &groups[self.duplicate_group];
+        let mut preference = None;
+        egui::ScrollArea::vertical()
+            .id_salt("duplicate-members")
+            .show_rows(
+                ui,
+                ui.spacing().interact_size.y,
+                group.len(),
+                |ui, range| {
+                    for key in &group[range] {
+                        let preferred = self.model.preferred_representative(key);
+                        if ui
+                            .add_enabled(
+                                current,
+                                egui::Button::new(crate::project_summary::path(key))
+                                    .selected(preferred),
+                            )
+                            .clicked()
+                        {
+                            preference = Some(key.clone());
+                        }
+                    }
+                },
+            );
+        if let Some(key) = preference {
+            let group = group.clone();
+            self.model.prefer_representative(&group, key);
+        }
     }
 
     fn preview(&mut self, ui: &mut egui::Ui) {
@@ -2628,6 +2824,12 @@ impl eframe::App for ContextApp {
                         "Search results",
                     );
                     ui.selectable_value(&mut self.compact_tab, CompactTab::Preview, "Preview");
+                    ui.selectable_value(&mut self.compact_tab, CompactTab::Package, "Package");
+                    ui.selectable_value(
+                        &mut self.compact_tab,
+                        CompactTab::Duplicates,
+                        "Duplicates",
+                    );
                     ui.selectable_value(&mut self.compact_tab, CompactTab::Settings, "Settings");
                 });
                 ui.separator();
@@ -2637,6 +2839,8 @@ impl eframe::App for ContextApp {
                         preview_request = self.search.results_ui(ui, &mut self.model);
                     }
                     CompactTab::Preview => self.preview(ui),
+                    CompactTab::Package => self.package_view(ui, false),
+                    CompactTab::Duplicates => self.package_view(ui, true),
                     CompactTab::Settings => {
                         egui::ScrollArea::vertical().show(ui, |ui| self.settings(ui));
                     }
@@ -2663,6 +2867,8 @@ impl eframe::App for ContextApp {
                 ui.horizontal_wrapped(|ui| {
                     ui.selectable_value(&mut self.center_tab, CenterTab::Search, "Search results");
                     ui.selectable_value(&mut self.center_tab, CenterTab::Preview, "Source preview");
+                    ui.selectable_value(&mut self.center_tab, CenterTab::Package, "Package");
+                    ui.selectable_value(&mut self.center_tab, CenterTab::Duplicates, "Duplicates");
                 });
                 ui.separator();
                 match self.center_tab {
@@ -2670,6 +2876,8 @@ impl eframe::App for ContextApp {
                         preview_request = self.search.results_ui(ui, &mut self.model);
                     }
                     CenterTab::Preview => self.preview(ui),
+                    CenterTab::Package => self.package_view(ui, false),
+                    CenterTab::Duplicates => self.package_view(ui, true),
                 }
             });
         }
@@ -2737,6 +2945,8 @@ mod tests {
         )
         .unwrap();
         let mut app = ContextApp {
+            package_page: 0,
+            duplicate_group: 0,
             model,
             tree: FileTree::default(),
             tree_widgets: Vec::new(),
