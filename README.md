@@ -176,6 +176,35 @@ Copy the generated output to the clipboard after writing the output file:
 code-file-wrapper run --dir . --file-type Rust --recursive --copy
 ```
 
+### Advanced Context Quickstart
+
+For a reusable plain-text package, use the opt-in `context` command. It defaults
+to automatic recursive selection, smart exclusions, `.gitignore` rules,
+standard summary, AI-readable UTF-8 text, verified-wrapper overwrite, and no
+clipboard/open/reveal action:
+
+```bat
+code-file-wrapper context --dir "C:\Work\sample project" --output "D:\AI Exports\sample.txt"
+```
+
+The output parent must already exist. Run the same command again after editing
+the project to create a fresh package. The advanced command is separate from
+legacy `run` and profiles; their flags, defaults, and output remain unchanged.
+
+Reusable Windows recipes and a synthetic project are in
+[`examples/cli/`](examples/cli/). Start with
+[`wrap-project.bat`](examples/cli/wrap-project.bat), or use
+[`wrap-from-config.bat`](examples/cli/wrap-from-config.bat) and its full
+version-1 TOML sample when you need repeated lists or long instructions. Both
+anchor paths to the recipe rather than the caller's current directory.
+
+See the complete [advanced CLI reference](docs/CLI_REFERENCE.md) for every
+option, TOML key, default, path origin, safety rule, CMD quoting constraint and
+exit code. The [AI context format guide](docs/AI_CONTEXT_FORMAT.md) documents
+the actual `.txt` framing and a complete sample package. Review exported text
+and your employer's sharing policy before sending it anywhere; filename
+safeguards are not content secret scanning.
+
 ### Default Output Behavior
 
 - No arguments launches the GUI: `code-file-wrapper`.

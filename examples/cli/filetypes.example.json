@@ -1,0 +1,4 @@
+[
+  { "name": "Rust", "extensions": ["rs"] },
+  { "name": "Web", "extensions": ["html", "css", "js", "ts", "json"] }
+]

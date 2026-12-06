@@ -1,0 +1,2 @@
+Return a short explanation followed by a concise list of relevant relative
+paths. Say when the package does not contain enough evidence.

@@ -1,0 +1,3 @@
+Synthetic example only. The fixture contains a small Rust library and an
+independent static web sample. This description is user-authored background,
+not a claim that the wrapper executed either project.

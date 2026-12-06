@@ -1,0 +1,2 @@
+The explanation must identify the greeting function's input and return value,
+and must not infer behavior from files that were omitted.

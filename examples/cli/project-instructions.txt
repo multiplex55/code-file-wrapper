@@ -1,0 +1,2 @@
+This is a synthetic teaching fixture. Keep any proposed change local to the
+shown example and preserve its simple behavior.

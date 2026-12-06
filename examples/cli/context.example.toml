@@ -1,0 +1,95 @@
+# Advanced context recipe, version 1. Paths in this file are relative to this
+# TOML file's directory, not the directory from which the launcher is run.
+# This complete, runnable example points at the bundled synthetic fixture.
+version = 1
+
+# Required source root and explicit .txt destination. The launcher creates the
+# exports directory before running; the application itself does not create it.
+dir = 'fixture with spaces'
+output = 'exports with spaces/config-package.txt'
+
+# These are optional read-only legacy stores. Their example files are bundled.
+filetypes_file = 'filetypes.example.json'
+presets_file = 'presets.example.json'
+
+# Select the Rust group plus manifest and Markdown files. `include_file` adds an
+# extensionless file; globs and keys below are always relative to `dir`.
+select = 'extensions'
+file_type = ['Rust']
+ext = ['toml', 'md']
+include_file = ['LICENSE', 'docs/naïve note.md']
+include = ['docs/**/*.md']
+exclude = ['target/**', 'node_modules/**']
+recursive = true
+smart_exclusions = true
+respect_gitignore = true
+
+# Search is optional. This example adds bounded matching Rust excerpts to the
+# extension-based baseline. Radius is valid because coverage is `excerpts`.
+search = ['greeting']
+search_mode = 'content'
+search_action = 'add'
+search_scope = 'project'
+search_subtree = 'src'
+search_ext = ['rs']
+case_sensitive = false
+whole_word = false
+search_coverage = 'excerpts'
+excerpt_radius = 3
+
+# Last matching detail rule wins. Rust syntax transforms may fall back to full
+# source if unsupported. Summary contains local facts, not inferred semantics.
+detail = 'full'
+detail_rule = ['src/**/*.rs=compact']
+summary = 'standard'
+line_numbers = true
+duplicates = 'detect'
+duplicate_prefer = []
+format = 'ai-text'
+
+# User-authored overview and instructions are fresh-read inputs, kept separate
+# from source selection. Files resolve relative to this recipe.
+overview_file = ['project overview.txt']
+template = ['builtin-explanation']
+preset = ['Synthetic review note']
+task = 'Explain the selected Rust API using the included evidence.'
+task_file = 'task-instructions.txt'
+constraints = 'Do not claim the fixture was executed.'
+constraints_file = 'constraints.txt'
+response_requirements = 'Keep the answer concise.'
+response_requirements_file = 'response-requirements.txt'
+acceptance = 'Identify the input and return value.'
+acceptance_file = 'acceptance.txt'
+project_instructions_file = 'project-instructions.txt'
+additional_file = ['additional-instructions.txt']
+additional = 'Mention important limits when relevant.'
+
+# Automation defaults: strict completeness, text report, verified-wrapper
+# replacement only, and no clipboard/open/reveal action.
+dry_run = false
+report = 'text'
+quiet = false
+verbose = false
+allow_partial = false
+overwrite = 'verified'
+copy = false
+open = false
+reveal = false
+
+# Alternatives to edit, not uncomment in addition to the active key:
+# select = 'auto'       # use catalog recommendations; remove file_type/ext or set both to []
+# file_type = []
+# ext = []
+# search = []           # also remove the search controls and excerpt_radius above
+# search_coverage = 'full' # also remove excerpt_radius above
+# format = 'tagged'     # first set overview_file = []; overview is ai-text only
+# summary = 'disabled'
+# detail = 'public-interface'
+# duplicates = 'omit'   # add duplicate_prefer only for selected equivalently represented files
+# dry_run = true        # validate and report a plan without saving or post-actions
+# allow_partial = true  # accept ordinary incomplete results; exit code 3 remains nonzero
+# overwrite = 'never'   # reject any existing output
+# overwrite = 'external' # ordinary existing file only outside the project
+# copy = true            # local clipboard action after successful publication
+# open = true            # requires an output filename ending in .txt
+# reveal = true          # reveal the published artifact using guarded platform behavior

@@ -1,0 +1,2 @@
+When discussing search results, mention that search is bounded and does not
+prove that unreturned matches or omitted files do not exist.
