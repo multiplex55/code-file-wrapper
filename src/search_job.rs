@@ -197,30 +197,45 @@ impl SearchJob {
         action: Action,
         target: Target<'_>,
     ) -> Result<usize, &'static str> {
+        self.apply_coverage(controller, action, target, None, false)
+    }
+
+    pub fn apply_coverage(
+        &self,
+        controller: &mut Controller,
+        action: Action,
+        target: Target<'_>,
+        radius: Option<usize>,
+        rebuild: bool,
+    ) -> Result<usize, &'static str> {
         let result = self
             .results(controller)
             .ok_or("Search results are not ready or are stale.")?;
-        controller.apply_search_result(result, action, target)
+        controller.apply_search_result(result, action, target, radius, rebuild)
     }
 
-    /// Resolve an admitted result back to the native key and original line.
-    /// Focus the key in the UI, then use PreviewState::request_line_jump.
+    /// Resolve an admitted result to the native key and fingerprint-bound line.
     pub fn preview_target(
         &self,
         controller: &Controller,
         key: &RelativeKey,
         occurrence: Option<usize>,
-    ) -> Option<(RelativeKey, Option<usize>)> {
+    ) -> Option<(RelativeKey, Option<crate::preview_job::SearchLine>)> {
         let row = self
             .results(controller)?
             .rows
             .iter()
             .find(|row| &row.key == key && row.admitted)?;
-        let line = match occurrence {
-            Some(index) => row.occurrences.get(index)?.line,
+        let hit = match occurrence {
+            Some(index) => row
+                .occurrences
+                .get(index)?
+                .line
+                .zip(row.fingerprint)
+                .map(|(line, digest)| crate::preview_job::SearchLine { line, digest }),
             None => None,
         };
-        Some((row.key.clone(), line))
+        Some((row.key.clone(), hit))
     }
 }
 
@@ -232,7 +247,7 @@ impl Drop for SearchJob {
     }
 }
 
-fn work(mailbox: &(Mutex<Slot>, Condvar), wake: &dyn Fn()) {
+fn work(mailbox: &(Mutex<Slot>, Condvar), wake: &(dyn Fn() + Sync)) {
     loop {
         let (request, cancel) = {
             let slot = mailbox.0.lock().unwrap();
@@ -369,7 +384,18 @@ mod tests {
             assert_eq!(f.app.selected_keys(), &original);
             assert_eq!(
                 job.preview_target(&f.app, file, Some(0)),
-                Some((file.clone(), Some(1)))
+                Some((
+                    file.clone(),
+                    Some(crate::preview_job::SearchLine {
+                        line: 1,
+                        digest: crate::publication::fingerprint(
+                            std::fs::read(f.dir.path().join("repo").join(file.as_path()))
+                                .unwrap()
+                                .as_slice()
+                        )
+                        .unwrap(),
+                    })
+                ))
             );
             assert_eq!(
                 job.apply(&mut f.app, Action::Add, Target::AllAdmitted),

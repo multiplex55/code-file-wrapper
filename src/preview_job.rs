@@ -3,7 +3,7 @@ use crate::{
     app_job::Job,
     catalog::{Entry, EntryKind, EntryState, ResolvedRoot},
     context::{Cancellation, RelativeKey},
-    publication::Identity,
+    publication::{fingerprint, Fingerprint, Identity},
     source_read,
 };
 use std::{
@@ -47,6 +47,13 @@ pub(crate) struct PreviewDocument {
     pub truncated: bool,
     pub line_count: usize,
     pub highlights: Vec<HighlightSpan>,
+    digest: Option<Fingerprint>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SearchLine {
+    pub line: usize,
+    pub digest: Fingerprint,
 }
 
 pub(crate) struct PreviewJob {
@@ -110,6 +117,7 @@ pub(crate) struct PreviewState {
     pub issue: Option<String>,
     pub pending_line: Option<usize>,
     pub pending_line_key: Option<RelativeKey>,
+    search_jump: Option<(RelativeKey, SearchLine)>,
     pub line_input: String,
     pub jump_notice: Option<String>,
     pub copy_status: Option<String>,
@@ -148,6 +156,7 @@ impl PreviewState {
             self.status = PreviewLoadStatus::Empty;
             self.pending_line = None;
             self.pending_line_key = None;
+            self.search_jump = None;
             self.line_input.clear();
             self.jump_notice = None;
             self.copy_status = None;
@@ -274,11 +283,19 @@ impl PreviewState {
         }
     }
 
-    pub fn request_line_jump(&mut self, key: RelativeKey, line: usize) {
-        self.pending_line = Some(line);
-        self.pending_line_key = Some(key.clone());
-        self.line_input = line.to_string();
+    pub fn request_search_jump(&mut self, key: RelativeKey, hit: Option<SearchLine>) {
+        self.pending_line = None;
+        self.pending_line_key = None;
+        self.line_input.clear();
         self.jump_notice = None;
+        self.search_jump = None;
+        if let Some(hit) = hit {
+            if self.selected_key.as_ref() == Some(&key) {
+                // Cached and in-flight reads can predate activation.
+                self.retry();
+            }
+            self.search_jump = Some((key, hit));
+        }
     }
 
     pub fn clear(&mut self) {
@@ -293,6 +310,7 @@ impl PreviewState {
         self.root_identity = None;
         self.pending_line = None;
         self.pending_line_key = None;
+        self.search_jump = None;
         self.line_input.clear();
         self.jump_notice = None;
         self.copy_status = None;
@@ -320,6 +338,13 @@ impl PreviewState {
             self.pending_line = None;
             self.pending_line_key = None;
         }
+        if self
+            .search_jump
+            .as_ref()
+            .is_some_and(|(key, _)| Some(key) != self.selected_key.as_ref())
+        {
+            self.search_jump = None;
+        }
     }
 
     fn apply_result(
@@ -332,6 +357,20 @@ impl PreviewState {
         }
         match result {
             Ok(document) if document.revision == revision => {
+                if let Some((key, hit)) = self
+                    .search_jump
+                    .take()
+                    .filter(|(key, _)| key == &revision.key)
+                {
+                    match document.digest {
+                        Some(digest) if digest == hit.digest && (1..=document.line_count).contains(&hit.line) => {
+                            self.pending_line = Some(hit.line);
+                            self.pending_line_key = Some(key);
+                        }
+                        None => self.jump_notice = Some("Search jump unavailable: the bounded preview does not contain the complete source needed to verify this hit. You can inspect the loaded prefix or use Go to line manually.".into()),
+                        _ => self.jump_notice = Some("Search hit is stale: the preview does not match the searched source. Refresh and rerun the search.".into()),
+                    }
+                }
                 if self.pending_line_key.as_ref() == Some(&document.revision.key) {
                     if let Some(line) = self.pending_line {
                         self.line_input = line.to_string();
@@ -354,6 +393,9 @@ impl PreviewState {
                 self.issue = None;
             }
             Err(error) => {
+                if self.search_jump.take().is_some() {
+                    self.jump_notice = Some("Search jump unavailable: the source could not be revalidated. Refresh and rerun the search.".into());
+                }
                 self.document = None;
                 self.status = PreviewLoadStatus::Failed;
                 self.issue = Some(format!(
@@ -381,6 +423,11 @@ fn read_preview(
     )?;
     let truncated = source.truncated;
     let source_bytes = source.size;
+    let digest = if !truncated && source.bytes.len() as u64 == source_bytes {
+        Some(fingerprint(source.bytes.as_slice())?)
+    } else {
+        None
+    };
     let text = decode_preview(source.bytes, truncated)?;
     let line_count = text.lines().count();
     let preview_bytes = text.len();
@@ -393,6 +440,7 @@ fn read_preview(
         truncated,
         line_count,
         highlights,
+        digest,
     })
 }
 
@@ -613,6 +661,104 @@ mod tests {
         }
     }
 
+    #[test]
+    fn search_jump_reloads_cached_preview_and_rejects_changed_or_capped_source() -> io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("a.rs");
+        let original = "head\nneedle\nend";
+        let changed = "head needle\nend";
+        assert_eq!(original.len(), changed.len());
+        fs::write(&path, original)?;
+        let root = resolved_root(temp.path());
+        let original_entry = entry(&root, "a.rs");
+        let key = original_entry.key.clone();
+        let hit = SearchLine {
+            line: 2,
+            digest: fingerprint(original.as_bytes())?,
+        };
+        let (send, wake) = mpsc::channel();
+        let sync = |state: &mut PreviewState, entry: &Entry, catalog_epoch| {
+            for _ in 0..8 {
+                let send = send.clone();
+                state.sync(
+                    Some(&root),
+                    1,
+                    catalog_epoch,
+                    Some(key.clone()),
+                    Some(entry),
+                    false,
+                    Arc::new(move || {
+                        let _ = send.send(());
+                    }),
+                );
+                state.poll();
+                if !matches!(
+                    state.status,
+                    PreviewLoadStatus::Loading | PreviewLoadStatus::Waiting
+                ) {
+                    return;
+                }
+                wake.recv_timeout(Duration::from_secs(5)).unwrap();
+                state.poll();
+                if !matches!(
+                    state.status,
+                    PreviewLoadStatus::Loading
+                        | PreviewLoadStatus::Waiting
+                        | PreviewLoadStatus::Empty
+                ) {
+                    return;
+                }
+            }
+            panic!("Test preview did not finish");
+        };
+        let mut state = PreviewState::default();
+        sync(&mut state, &original_entry, 1);
+        state.request_search_jump(key.clone(), Some(hit));
+        assert!(state.document.is_none(), "cached preview must be discarded");
+        sync(&mut state, &original_entry, 1);
+        assert_eq!(state.pending_line, Some(2));
+        assert_eq!(state.pending_line_key.as_ref(), Some(&key));
+
+        // Retain the same size, file identity and discovery mtime so this
+        // exercises the fingerprint check rather than metadata rejection.
+        fs::write(&path, changed)?;
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&path)?
+            .set_times(fs::FileTimes::new().set_modified(original_entry.modified.unwrap()))?;
+        state.request_search_jump(key.clone(), Some(hit));
+        sync(&mut state, &original_entry, 1);
+        assert_eq!(state.document.as_ref().unwrap().text, changed);
+        assert_eq!(state.pending_line, None);
+        assert!(state.jump_notice.as_deref().unwrap().contains("stale"));
+
+        let large = format!("needle\n{}", "x".repeat(MAX_PREVIEW_BYTES));
+        fs::write(&path, &large)?;
+        let large_entry = entry(&root, "a.rs");
+        state.request_search_jump(
+            key.clone(),
+            Some(SearchLine {
+                line: 1,
+                digest: fingerprint(large.as_bytes())?,
+            }),
+        );
+        sync(&mut state, &large_entry, 2);
+        assert!(state.document.as_ref().unwrap().truncated);
+        assert!(state
+            .document
+            .as_ref()
+            .unwrap()
+            .text
+            .starts_with("needle\n"));
+        assert_eq!(state.pending_line, None);
+        assert!(state
+            .jump_notice
+            .as_deref()
+            .unwrap()
+            .contains("does not contain the complete source"));
+        Ok(())
+    }
+
     fn no_wake() -> Arc<dyn Fn() + Send + Sync> {
         Arc::new(|| {})
     }
@@ -745,6 +891,7 @@ mod tests {
                 truncated: false,
                 line_count: 1,
                 highlights: Vec::new(),
+                digest: None,
             };
             assert!(!state.apply_result(stale, Ok(document)));
             assert!(state.document.is_none());

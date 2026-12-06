@@ -584,7 +584,12 @@ impl ContextApp {
         self.preview.poll();
     }
 
-    fn open_preview_at(&mut self, key: RelativeKey, line: Option<usize>, ctx: &egui::Context) {
+    fn open_preview_at(
+        &mut self,
+        key: RelativeKey,
+        hit: Option<crate::preview_job::SearchLine>,
+        ctx: &egui::Context,
+    ) {
         if self.tree.entry(&key).is_none() {
             self.set_context_feedback(format!(
                 "Cannot preview {} because it is not in the current catalog.",
@@ -593,16 +598,7 @@ impl ContextApp {
             return;
         }
         self.tree.set_focused(Some(key.clone()));
-        if let Some(line) = line {
-            self.preview.request_line_jump(key, line);
-        } else {
-            // Filename/path searches have no source coordinate. Do not leave a
-            // previous content hit queued as though it belonged to this result.
-            self.preview.pending_line = None;
-            self.preview.pending_line_key = None;
-            self.preview.line_input.clear();
-            self.preview.jump_notice = None;
-        }
+        self.preview.request_search_jump(key, hit);
         self.compact_tab = CompactTab::Preview;
         self.center_tab = CenterTab::Preview;
         if !compact_layout(ctx.screen_rect().width()) {
@@ -1093,8 +1089,13 @@ impl ContextApp {
                                                 });
                                             }
                                         };
+                                        let include_label = if model.excerpt(&row.key).is_some() {
+                                            "Convert to whole current file"
+                                        } else {
+                                            "Include"
+                                        };
                                         if menu
-                                            .add_enabled(selectable, egui::Button::new("Include"))
+                                            .add_enabled(selectable, egui::Button::new(include_label))
                                             .clicked()
                                         {
                                             selection_action(&mut actions, true);
@@ -1396,6 +1397,9 @@ impl ContextApp {
             PreviewLoadStatus::Unavailable | PreviewLoadStatus::Failed => {
                 if let Some(issue) = &self.preview.issue {
                     ui.colored_label(ui.visuals().warn_fg_color, issue);
+                }
+                if let Some(notice) = &self.preview.jump_notice {
+                    ui.colored_label(ui.visuals().warn_fg_color, notice);
                 }
                 if entry.kind == EntryKind::File && entry.state == EntryState::Admitted {
                     if ui.button("Retry preview").clicked() {
@@ -2612,7 +2616,7 @@ impl eframe::App for ContextApp {
             });
         }
         if let Some(request) = preview_request {
-            self.open_preview_at(request.key, request.line, ctx);
+            self.open_preview_at(request.key, request.hit, ctx);
             self.sync_preview_target(ctx);
         }
         self.sync_tree();

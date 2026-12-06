@@ -3,19 +3,20 @@
 use crate::{
     catalog::{Artifacts, Entry, EntryKind, EntryState, ResolvedRoot},
     catalog_policy::{protected, Reason},
-    context::{Cancellation, RelativeKey},
+    context::{Cancellation, ContentRevision, Coverage, OriginalLines, RelativeKey},
     detection::{language_for_path, LanguageKind},
     file_ops::is_git_component,
     publication::{fingerprint, Fingerprint, Identity},
-    source_read,
+    rust_syntax, source_read, source_span,
 };
 use regex::{Regex, RegexBuilder};
-use std::{collections::BTreeSet, ffi::OsString, io, ops::Range, path::PathBuf};
+use std::{collections::BTreeSet, ffi::OsString, io, ops::Range, path::PathBuf, sync::OnceLock};
 
 pub(crate) const FILE_LIMIT: usize = source_read::DEFAULT_SOURCE_BYTES;
 pub(crate) const RETRY_LIMIT: usize = 8 * 1024 * 1024;
 pub(crate) const CANDIDATE_LIMIT: usize = 50_000;
 const TOTAL_LIMIT: usize = 128 * 1024 * 1024;
+const SYNTAX_TOTAL_LIMIT: usize = 8 * 1024 * 1024;
 const RESULT_LIMIT: usize = 2_000;
 const OCCURRENCE_LIMIT: usize = 24;
 const SNIPPET_LIMIT: usize = 256;
@@ -29,6 +30,7 @@ pub(crate) enum Mode {
     Filename,
     Path,
     Regex,
+    Symbol,
     AllTerms,
     AnyTerm,
 }
@@ -89,8 +91,25 @@ impl Query {
         if self.text.len() > 4096 {
             return Err("Search query exceeds 4096 bytes.".into());
         }
+        if self.mode == Mode::Symbol {
+            static IDENTIFIER: OnceLock<Regex> = OnceLock::new();
+            if !IDENTIFIER
+                .get_or_init(|| {
+                    Regex::new(r"\A(?:r#)?[_\p{XID_Start}]\p{XID_Continue}*\z").unwrap()
+                })
+                .is_match(self.text.trim())
+            {
+                return Err("Symbol search expects one identifier spelling.".into());
+            }
+        }
         let terms: BTreeSet<&str> = if matches!(self.mode, Mode::AllTerms | Mode::AnyTerm) {
             self.text.split_whitespace().collect()
+        } else if self.mode == Mode::Symbol {
+            BTreeSet::from([self
+                .text
+                .trim()
+                .strip_prefix("r#")
+                .unwrap_or(self.text.trim())])
         } else {
             BTreeSet::from([self.text.as_str()])
         };
@@ -105,7 +124,7 @@ impl Query {
                 } else {
                     regex::escape(term)
                 };
-                let pattern = if self.whole_word {
+                let pattern = if self.whole_word || self.mode == Mode::Symbol {
                     format!(r"\b{{start}}(?:{pattern})\b{{end}}")
                 } else {
                     pattern
@@ -262,6 +281,7 @@ impl Request {
 
 #[derive(Debug)]
 pub(crate) struct Occurrence {
+    pub declaration: Option<&'static str>,
     pub line: Option<usize>,
     /// Absolute original byte offsets, only for content.
     pub source: Option<Range<usize>>,
@@ -272,6 +292,11 @@ pub(crate) struct Occurrence {
 
 #[derive(Debug)]
 pub(crate) struct FileMatch {
+    pub declarations: usize,
+    pub symbol_label: Option<&'static str>,
+    hit_lines: Vec<OriginalLines>,
+    line_count: usize,
+    excerpt_capped: bool,
     pub key: RelativeKey,
     pub bytes: u64,
     pub language: Option<LanguageKind>,
@@ -281,6 +306,31 @@ pub(crate) struct FileMatch {
     pub fingerprint: Option<Fingerprint>,
     pub matched_terms: usize,
     pub exact_name: bool,
+}
+
+impl FileMatch {
+    pub fn excerpt(&self, radius: usize) -> Result<Coverage, &'static str> {
+        let revision = self
+            .fingerprint
+            .ok_or("Filename/path hits have no source lines for excerpts.")?;
+        if self.excerpt_capped {
+            return Err("Too many disjoint match lines for exact excerpt selection; refine the query or choose whole files.");
+        }
+        Ok(Coverage::Excerpts {
+            revision: ContentRevision(revision),
+            lines: source_span::merge(
+                self.hit_lines
+                    .iter()
+                    .map(|r| {
+                        source_span::range(
+                            r.first.get().saturating_sub(radius).max(1),
+                            r.last.get().saturating_add(radius).min(self.line_count),
+                        )
+                    })
+                    .collect(),
+            ),
+        })
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -343,11 +393,8 @@ impl Results {
     pub fn sort(&mut self, sort: Sort) {
         self.rows.sort_unstable_by(|a, b| {
             let order = match sort {
-                Sort::Relevance => (b.exact_name, b.matched_terms, b.match_count).cmp(&(
-                    a.exact_name,
-                    a.matched_terms,
-                    a.match_count,
-                )),
+                Sort::Relevance => (b.declarations, b.exact_name, b.matched_terms, b.match_count)
+                    .cmp(&(a.declarations, a.exact_name, a.matched_terms, a.match_count)),
                 Sort::Filename => a
                     .key
                     .as_path()
@@ -383,6 +430,7 @@ fn occurrence(text: &str, hit: Range<usize>, line: Option<usize>, base: usize) -
         end -= 1;
     }
     Occurrence {
+        declaration: None,
         line,
         source: line.map(|_| base + hit.start..base + hit.end),
         snippet: text[start..end].to_owned(),
@@ -405,6 +453,7 @@ impl Matcher {
         entry: &Entry,
         source: source_read::Source,
         cancel: &Cancellation,
+        syntax_budget: &mut usize,
     ) -> io::Result<Option<FileMatch>> {
         let path = entry.key.as_path();
         let name = path.file_name().and_then(|name| name.to_str());
@@ -422,7 +471,15 @@ impl Matcher {
                 "source or path is not searchable UTF-8 text",
             )
         })?;
+        if self.mode == Mode::Symbol && !self.patterns[0].is_match(text) {
+            return Ok(None);
+        }
         let mut row = FileMatch {
+            declarations: 0,
+            symbol_label: None,
+            hit_lines: Vec::new(),
+            line_count: 0,
+            excerpt_capped: false,
             language: language_for_path(path),
             key: entry.key.clone(),
             bytes: source.size,
@@ -435,7 +492,56 @@ impl Matcher {
                 .zip(self.exact_name.as_ref())
                 .is_some_and(|(name, regex)| regex.is_match(name)),
         };
+        let declarations = if self.mode == Mode::Symbol {
+            match if row.language != Some(LanguageKind::Rust) {
+                Err("Unsupported language; text fallback")
+            } else if text.len() > *syntax_budget {
+                Err("Query syntax budget exhausted; text fallback")
+            } else {
+                if text.len() <= rust_syntax::LIMIT {
+                    *syntax_budget -= text.len();
+                }
+                rust_syntax::declarations(text)
+            } {
+                Ok(declarations) => {
+                    row.symbol_label = Some(
+                        "Rust declarations and textual identifier hits (not resolved references)",
+                    );
+                    declarations
+                }
+                Err(label) => {
+                    row.symbol_label = Some(label);
+                    Default::default()
+                }
+            }
+        } else {
+            Default::default()
+        };
         let mut seen = 0u32;
+        let mut record = |text: &str, hit: Range<usize>, line: Option<usize>, base| {
+            row.match_count += 1;
+            let declaration = declarations.get(&(base + hit.start)).copied();
+            row.declarations += usize::from(declaration.is_some());
+            if row.occurrences.len() < OCCURRENCE_LIMIT {
+                let mut hit = occurrence(text, hit, line, base);
+                hit.declaration = declaration;
+                row.occurrences.push(hit);
+            }
+            if let Some(line) = line {
+                if let Some(last) = row
+                    .hit_lines
+                    .last_mut()
+                    .filter(|last| line <= last.last.get() + 1)
+                {
+                    last.last = source_span::range(line, line).last;
+                } else if row.hit_lines.len() < 256 {
+                    row.hit_lines.push(source_span::range(line, line));
+                } else {
+                    row.excerpt_capped = true;
+                }
+            }
+        };
+        let mut visits = 0usize;
         let mut visit = |text: &str, line, base| -> io::Result<()> {
             cancel.check()?;
             // Arbitrary regex iteration can rescan suffixes; bound that work
@@ -448,15 +554,12 @@ impl Matcher {
             }
             if let [pattern] = self.patterns.as_slice() {
                 for hit in pattern.find_iter(text) {
-                    if row.match_count % 256 == 0 {
+                    if visits % 256 == 0 {
                         cancel.check()?;
                     }
+                    visits += 1;
                     seen = 1;
-                    row.match_count += 1;
-                    if row.occurrences.len() < OCCURRENCE_LIMIT {
-                        row.occurrences
-                            .push(occurrence(text, hit.range(), line, base));
-                    }
+                    record(text, hit.range(), line, base);
                 }
                 return Ok(());
             }
@@ -476,7 +579,7 @@ impl Matcher {
                 else {
                     break;
                 };
-                if row.match_count % 256 == 0 {
+                if visits % 256 == 0 {
                     cancel.check()?;
                 }
                 for (index, next) in next.iter_mut().enumerate() {
@@ -485,26 +588,24 @@ impl Matcher {
                         *next = iterators[index].next();
                     }
                 }
-                row.match_count += 1;
-                if row.occurrences.len() < OCCURRENCE_LIMIT {
-                    row.occurrences
-                        .push(occurrence(text, hit.range(), line, base));
-                }
+                visits += 1;
+                record(text, hit.range(), line, base);
             }
             Ok(())
         };
+        let mut line_count = 0;
         if content {
-            let mut base = 0;
-            for (index, raw) in text.split_inclusive('\n').enumerate() {
+            for (index, bytes, raw) in source_span::lines(text) {
                 let line = raw
                     .strip_suffix('\n')
                     .map_or(raw, |line| line.strip_suffix('\r').unwrap_or(line));
-                visit(line, Some(index + 1), base)?;
-                base += raw.len();
+                visit(line, Some(index), bytes.start)?;
+                line_count = index;
             }
         } else {
             visit(text, None, 0)?;
         }
+        row.line_count = line_count;
         row.matched_terms = seen.count_ones() as usize;
         if row.match_count == 0
             || (self.mode == Mode::AllTerms && row.matched_terms != self.patterns.len())
@@ -522,8 +623,37 @@ impl Matcher {
 pub(crate) fn run(
     request: Request,
     cancel: &Cancellation,
-    mut notify: impl FnMut(Progress),
+    notify: impl FnMut(Progress) + Send,
 ) -> Results {
+    if request.matcher.mode != Mode::Symbol {
+        return run_inner(request, cancel, notify);
+    }
+    // Span locations retain source in proc-macro2's thread-local map. End the
+    // parser thread with this query rather than retaining files across queries.
+    let revision = request.revision;
+    std::thread::scope(|scope| {
+        match std::thread::Builder::new()
+            .name("context-symbol-search".into())
+            .stack_size(16 * 1024 * 1024)
+            .spawn_scoped(scope, move || run_inner(request, cancel, notify))
+        {
+            Ok(job) => job.join().expect("symbol search worker panicked"),
+            Err(error) => Results {
+                revision,
+                rows: Vec::new(),
+                progress: Progress::default(),
+                diagnostics: Vec::new(),
+                discovery_complete: false,
+                capped: false,
+                interrupted: false,
+                single_file_retry: false,
+                error: Some(format!("Could not start symbol search: {error}")),
+            },
+        }
+    })
+}
+
+fn run_inner(request: Request, cancel: &Cancellation, mut notify: impl FnMut(Progress)) -> Results {
     let mut result = Results {
         revision: request.revision,
         rows: Vec::new(),
@@ -555,6 +685,7 @@ pub(crate) fn run(
         }
     };
     let mut bytes_left = TOTAL_LIMIT;
+    let mut syntax_budget = SYNTAX_TOTAL_LIMIT;
     for entry in request.entries {
         if cancel.check().is_err() {
             result.interrupted = true;
@@ -601,7 +732,11 @@ pub(crate) fn run(
         let source = guard.read(&entry, limit, content, Some(&artifacts), cancel);
         bytes_left -= source.as_ref().map_or(required, |source| source.read_bytes);
         let outcome = match source {
-            Ok(source) if !source.truncated => request.matcher.matches(&entry, source, cancel),
+            Ok(source) if !source.truncated => {
+                request
+                    .matcher
+                    .matches(&entry, source, cancel, &mut syntax_budget)
+            }
             Ok(_) => {
                 result.skip(entry.key, Skip::TooLarge, None);
                 continue;
@@ -739,6 +874,109 @@ mod tests {
             .rows
             .is_empty());
         }
+    }
+
+    #[test]
+    fn symbol_declarations_rank_above_text_and_label_fallback() {
+        let dir = tempfile::tempdir().unwrap();
+        let rust = "const A: &str = r#\"fn needle() é\"#;\r\n\
+                    mod m { macro_rules! demo { () => { fn needle() {} } } }\r\n\
+                    mod n { fn é() {} fn needle() { needle(); } }\r\n\
+                    struct needle;";
+        let entries = vec![
+            entry("a.txt", "needle needle needle", dir.path()),
+            entry("b.rs", "fn needle(", dir.path()),
+            entry("z.rs", rust, dir.path()),
+        ];
+        let result = run(
+            setup(dir.path(), Mode::Symbol, "needle", entries),
+            &Cancellation::default(),
+            |_| {},
+        );
+        assert!(result.complete(), "{result:?}");
+        let row = &result.rows[0];
+        assert_eq!(row.key, key("z.rs"));
+        assert_eq!(row.declarations, 2);
+        assert_eq!(
+            row.occurrences
+                .iter()
+                .map(|hit| hit.declaration)
+                .collect::<Vec<_>>(),
+            [None, None, Some("function"), None, Some("struct")]
+        );
+        let hit = &row.occurrences[2];
+        assert_eq!(hit.line, Some(3));
+        assert_eq!(&rust[hit.source.clone().unwrap()], "needle");
+        assert_eq!(
+            result.rows[1].symbol_label,
+            Some("Unsupported language; text fallback")
+        );
+        assert_eq!(
+            result.rows[2].symbol_label,
+            Some("Rust parse failed; text fallback")
+        );
+    }
+
+    #[test]
+    fn excerpt_coordinates_include_hits_beyond_the_snippet_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let text = format!("{}\r\nother\nhit\nlast hit", "hit ".repeat(32));
+        let entries = vec![entry("a.rs", &text, dir.path())];
+        let result = run(
+            setup(dir.path(), Mode::Content, "hit", entries),
+            &Cancellation::default(),
+            |_| {},
+        );
+        let row = &result.rows[0];
+        assert_eq!(row.occurrences.len(), OCCURRENCE_LIMIT);
+        assert_eq!(
+            row.excerpt(0),
+            Ok(Coverage::Excerpts {
+                revision: ContentRevision(fingerprint(text.as_bytes()).unwrap()),
+                lines: vec![source_span::range(1, 1), source_span::range(3, 4)],
+            })
+        );
+        assert_eq!(
+            row.excerpt(20),
+            Ok(Coverage::Excerpts {
+                revision: ContentRevision(fingerprint(text.as_bytes()).unwrap()),
+                lines: vec![source_span::range(1, 4)],
+            })
+        );
+    }
+
+    #[test]
+    fn disjoint_excerpt_limit_does_not_silently_use_a_partial_set() {
+        let dir = tempfile::tempdir().unwrap();
+        let text = "hit\nother\n".repeat(257);
+        let entries = vec![entry("a.rs", &text, dir.path())];
+        let result = run(
+            setup(dir.path(), Mode::Content, "hit", entries),
+            &Cancellation::default(),
+            |_| {},
+        );
+        assert!(result.complete());
+        assert_eq!(result.rows[0].match_count, 257);
+        assert!(result.rows[0]
+            .excerpt(20)
+            .unwrap_err()
+            .contains("exact excerpt"));
+    }
+
+    #[test]
+    fn symbol_raw_identifier_and_shebang_keep_original_byte_positions() {
+        let dir = tempfile::tempdir().unwrap();
+        let text = "\u{feff}#!/example-é\r\npub fn r#type() {}";
+        let entries = vec![entry("a.rs", text, dir.path())];
+        let result = run(
+            setup(dir.path(), Mode::Symbol, "r#type", entries),
+            &Cancellation::default(),
+            |_| {},
+        );
+        let hit = &result.rows[0].occurrences[0];
+        assert_eq!(hit.declaration, Some("function"));
+        assert_eq!(hit.line, Some(2));
+        assert_eq!(&text[hit.source.clone().unwrap()], "type");
     }
 
     #[test]

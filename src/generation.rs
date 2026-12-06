@@ -147,7 +147,13 @@ pub(crate) fn prepare_plan(
                     }
                 }
                 let representation = Representation {
-                    coverage: file.coverage.clone(),
+                    coverage: match &file.coverage {
+                        Coverage::Excerpts { revision, lines } => Coverage::Excerpts {
+                            revision: revision.clone(),
+                            lines: crate::source_span::merge(lines.clone()),
+                        },
+                        Coverage::Full => Coverage::Full,
+                    },
                     detail: file.detail.unwrap_or(*default_detail),
                 };
                 match entries.entry(file.key.clone()) {
@@ -166,7 +172,10 @@ pub(crate) fn prepare_plan(
             }
             for (index, key) in entries.keys().enumerate() {
                 cancel.check()?;
-                source_path(&root, key)?;
+                source_path(&root, key).map_err(|error| match entries[key].coverage {
+                    Coverage::Excerpts { .. } => excerpt_error(key, error),
+                    Coverage::Full => error,
+                })?;
                 progress(Progress::Planning {
                     candidates: index + 1,
                 });
@@ -320,6 +329,60 @@ pub(crate) struct Rendered<'a> {
     sources: Vec<(&'a RelativeKey, Stamp, Fingerprint)>,
 }
 
+fn excerpt_error(key: &RelativeKey, cause: impl std::fmt::Display) -> Error {
+    Error::other(format!(
+        "Excerpt for {:?} is stale or unusable: {cause}. Refresh and rerun search to rebuild it, or explicitly select the whole current file.",
+        key.as_path()
+    ))
+}
+
+fn render_excerpts(
+    tag: &str,
+    contents: &str,
+    ranges: &[crate::context::OriginalLines],
+    cancel: &Cancellation,
+) -> io::Result<String> {
+    let mut out = Vec::new();
+    let mut next = 0;
+    let mut last = 0;
+    for (line, _, raw) in crate::source_span::lines(contents) {
+        last = line;
+        if line % 256 == 0 {
+            cancel.check()?;
+        }
+        if let Some(range) = ranges.get(next) {
+            if line == range.first.get() {
+                let after = if next == 0 {
+                    1
+                } else {
+                    ranges[next - 1].last.get() + 1
+                };
+                if after < line {
+                    writeln!(out, "[{tag}: omitted lines {after}-{}]", line - 1)?;
+                }
+                writeln!(out, "[{tag}: original lines {line}-{}]", range.last)?;
+            }
+            if line >= range.first.get() {
+                out.extend_from_slice(raw.as_bytes());
+                if line == range.last.get() {
+                    next += 1;
+                }
+            }
+        }
+    }
+    if next != ranges.len() {
+        return Err(Error::new(
+            ErrorKind::InvalidData,
+            "range exceeds original source",
+        ));
+    }
+    let end = ranges.last().expect("nonempty validated ranges").last.get();
+    if last > end {
+        writeln!(out, "[{tag}: omitted lines {}-{last}]", end + 1)?;
+    }
+    Ok(String::from_utf8(out).expect("constructed from UTF-8"))
+}
+
 /// The same complete stream can target a file or a preview sink. Callers must
 /// discard a partial stream on error.
 pub(crate) fn render_plan<'a>(
@@ -336,13 +399,17 @@ pub(crate) fn render_plan<'a>(
             total: plan.entries.len(),
         });
         cancel.check()?;
-        if representation.coverage != Coverage::Full || representation.detail != Detail::Full {
+        if representation.detail != Detail::Full {
             return Err(Error::new(
                 ErrorKind::Unsupported,
-                "excerpt and reduced detail rendering are not yet supported",
+                "reduced detail rendering is not yet supported",
             ));
         }
+        let excerpt = matches!(representation.coverage, Coverage::Excerpts { .. });
         let Some(tag) = key.as_path().to_str() else {
+            if excerpt {
+                return Err(excerpt_error(key, "path is not UTF-8"));
+            }
             counts.files_skipped += 1;
             counts.skipped_non_utf8_paths += 1;
             eprintln!("Skipping non-UTF-8 path {:?}", key.as_path());
@@ -354,10 +421,14 @@ pub(crate) fn render_plan<'a>(
                 .as_encoded_bytes()
                 .starts_with(TEMP_PREFIX.as_bytes())
         }) {
+            if excerpt {
+                return Err(excerpt_error(key, "temporary artifact path"));
+            }
             continue;
         }
         let mut file = match plan.root_chain.open_source(&plan.root, key) {
             Ok(file) => file,
+            Err(err) if excerpt => return Err(excerpt_error(key, err)),
             Err(err) if err.kind() != ErrorKind::InvalidInput => {
                 counts.files_skipped += 1;
                 eprintln!("Skipping {:?}: {err}", key.as_path());
@@ -366,9 +437,27 @@ pub(crate) fn render_plan<'a>(
             Err(err) => return Err(err),
         };
         let stamp = inspect(&file)?;
+        if excerpt
+            && (stamp.links != 1
+                || key
+                    .as_path()
+                    .ancestors()
+                    .any(crate::catalog_policy::protected))
+        {
+            return Err(excerpt_error(
+                key,
+                "protected path or unverifiable source aliases",
+            ));
+        }
         plan.destination.check_source(stamp)?;
         let mut contents = String::new();
-        let read = file.read_to_string(&mut contents);
+        let read = if excerpt {
+            (&mut file)
+                .take((crate::search::RETRY_LIMIT + 1) as u64)
+                .read_to_string(&mut contents)
+        } else {
+            file.read_to_string(&mut contents)
+        };
         if inspect(&file)? != stamp
             || inspect(&plan.root_chain.open_source(&plan.root, key)?)? != stamp
         {
@@ -378,15 +467,45 @@ pub(crate) fn render_plan<'a>(
             )));
         }
         if let Err(err) = read {
+            if excerpt {
+                return Err(excerpt_error(key, err));
+            }
             counts.files_skipped += 1;
             counts.skipped_non_utf8_files += usize::from(err.kind() == ErrorKind::InvalidData);
             eprintln!("Skipping {:?}: {err}", key.as_path());
             continue;
         }
         if verified_wrapper(contents.as_bytes()) {
+            if excerpt {
+                return Err(excerpt_error(key, "source is a wrapper artifact"));
+            }
             continue;
         }
-        if plan.destination.is_in_root() && !unambiguous_frame(tag, &contents) {
+        let digest = fingerprint(contents.as_bytes())?;
+        let rendered;
+        let body = match &representation.coverage {
+            Coverage::Full => contents.as_str(),
+            Coverage::Excerpts { revision, lines } => {
+                if contents.len() > crate::search::RETRY_LIMIT
+                    || contents.contains('\0')
+                    || digest != revision.0
+                {
+                    return Err(excerpt_error(
+                        key,
+                        "original bytes do not match the stored fingerprint",
+                    ));
+                }
+                rendered = render_excerpts(tag, &contents, lines, cancel).map_err(|error| {
+                    if error.kind() == ErrorKind::Interrupted {
+                        error
+                    } else {
+                        excerpt_error(key, error)
+                    }
+                })?;
+                &rendered
+            }
+        };
+        if plan.destination.is_in_root() && !unambiguous_frame(tag, body) {
             return Err(Error::new(
                 ErrorKind::InvalidInput,
                 format!(
@@ -395,9 +514,9 @@ pub(crate) fn render_plan<'a>(
                 ),
             ));
         }
-        writeln!(output, "<{tag}>\n{contents}\n</{tag}>\n")?;
+        writeln!(output, "<{tag}>\n{body}\n</{tag}>\n")?;
         counts.files_written += 1;
-        sources.push((key, stamp, fingerprint(contents.as_bytes())?));
+        sources.push((key, stamp, digest));
     }
     cancel.check()?;
     if plan.legacy_recursive.is_none() && counts.files_written == 0 {
@@ -547,10 +666,10 @@ mod tests {
         };
         let plan = prepare_plan(&request, &Cancellation::default(), |_| {})?;
         assert_eq!(plan.entries[&full.key].coverage, excerpt(1).coverage);
-        assert_eq!(
-            generate_tag_output(request).unwrap_err().kind(),
-            ErrorKind::Unsupported
-        );
+        assert!(generate_tag_output(request)
+            .unwrap_err()
+            .to_string()
+            .contains("stored fingerprint"));
         Ok(())
     }
 

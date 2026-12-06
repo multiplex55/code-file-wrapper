@@ -129,7 +129,7 @@ impl ResultProjection {
 
 pub(super) struct SearchPreview {
     pub key: RelativeKey,
-    pub line: Option<usize>,
+    pub hit: Option<crate::preview_job::SearchLine>,
 }
 
 enum UiAction {
@@ -157,6 +157,9 @@ pub(super) struct SearchPanel {
     worker_error: Option<String>,
     query_text: String,
     mode: Mode,
+    select_excerpts: bool,
+    excerpt_radius: usize,
+    rebuild_excerpts: bool,
     scope_kind: ScopeKind,
     scope_key: Option<RelativeKey>,
     scope_text: String,
@@ -199,6 +202,9 @@ impl SearchPanel {
             worker_error,
             query_text: String::new(),
             mode: Mode::Content,
+            select_excerpts: false,
+            excerpt_radius: 20,
+            rebuild_excerpts: false,
             scope_kind: ScopeKind::Project,
             scope_key: None,
             scope_text: String::new(),
@@ -662,6 +668,11 @@ impl SearchPanel {
                     ui.selectable_value(&mut self.mode, Mode::Filename, "Filename");
                     ui.selectable_value(&mut self.mode, Mode::Path, "Relative path");
                     ui.selectable_value(&mut self.mode, Mode::Regex, "Regular expression");
+                    ui.selectable_value(
+                        &mut self.mode,
+                        Mode::Symbol,
+                        "Rust declaration / identifier",
+                    );
                     ui.selectable_value(&mut self.mode, Mode::AllTerms, "All terms");
                     ui.selectable_value(&mut self.mode, Mode::AnyTerm, "Any term");
                 });
@@ -898,6 +909,25 @@ impl SearchPanel {
     ) -> Option<SearchPreview> {
         ui.heading("Search results");
         ui.horizontal_wrapped(|ui| {
+            ui.checkbox(&mut self.select_excerpts, "Select match excerpts instead of whole files");
+            if self.select_excerpts {
+                ui.add(egui::DragValue::new(&mut self.excerpt_radius).range(0..=1000).suffix(" lines on each side"));
+                ui.checkbox(&mut self.rebuild_excerpts, "Rebuild existing excerpts")
+                    .on_hover_text("Refresh and rerun the query, then Add to replace stored ranges with these results rather than merging. Uncheck excerpt selection and Add to convert to whole current files.");
+            }
+        });
+        if let Some(key) = controller.unavailable_excerpt().cloned() {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(format!(
+                    "Unavailable excerpt: {}. Restore and refresh, or discard it.",
+                    key.as_path().display()
+                ));
+                if ui.button("Discard unavailable excerpt").clicked() {
+                    controller.discard_unavailable_excerpt(&key);
+                }
+            });
+        }
+        ui.horizontal_wrapped(|ui| {
             ui.label(format!("Scope: {}", self.scope_label(controller)));
             ui.label(format!("Mode: {}", mode_label(self.mode)));
             let response = ui.add(
@@ -928,7 +958,7 @@ impl SearchPanel {
         });
         ui.label("The result filter changes this view only. Search actions use the result model, including offscreen rows.");
         if self.sort == Sort::Relevance {
-            ui.weak("Relevance: exact filename match, matched-term coverage, then match count; stable path tie-breaker. No AI ranking.");
+            ui.weak("Relevance: Rust declaration count, exact filename match, matched-term coverage, then match count; stable path tie-breaker.");
         }
 
         if let Some(error) = self.query_error.as_ref() {
@@ -1399,8 +1429,8 @@ impl SearchPanel {
                             .job
                             .as_ref()
                             .and_then(|job| job.preview_target(controller, &key, occurrence));
-                        if let Some((key, line)) = target {
-                            *preview = Some(SearchPreview { key, line });
+                        if let Some((key, hit)) = target {
+                            *preview = Some(SearchPreview { key, hit });
                         } else {
                             self.notice =
                                 Some("This search result is stale; refresh the search before previewing it.".into());
@@ -1429,7 +1459,8 @@ impl SearchPanel {
         } else {
             Target::Chosen(&keys)
         };
-        match job.apply(controller, action, target) {
+        let radius = self.select_excerpts.then_some(self.excerpt_radius);
+        match job.apply_coverage(controller, action, target, radius, self.rebuild_excerpts) {
             Ok(count) => {
                 let verb = match action {
                     Action::Add => "Added",
@@ -1440,6 +1471,7 @@ impl SearchPanel {
                 self.notice = Some(format!(
                     "{verb} {count} eligible matching file(s). Search itself does not change selection."
                 ));
+                self.rebuild_excerpts = false;
             }
             Err(error) => self.notice = Some(error.into()),
         }
@@ -1457,6 +1489,7 @@ fn mode_label(mode: Mode) -> &'static str {
         Mode::Filename => "Filename",
         Mode::Path => "Relative path",
         Mode::Regex => "Regular expression",
+        Mode::Symbol => "Rust declaration / identifier",
         Mode::AllTerms => "All terms",
         Mode::AnyTerm => "Any term",
     }
@@ -1631,13 +1664,23 @@ fn render_file_row(
                 row_ui.horizontal_wrapped(|ui| {
                     ui.weak(format!(
                         "{} · {} · {} match(es) · {}",
-                        result_type(row),
+                        row.symbol_label.map_or_else(|| result_type(row), |label| format!("{} · {label}", result_type(row))),
                         format_bytes(row.bytes),
                         row.match_count,
                         if row.admitted {
                             format!(
-                                "{} · Full-file coverage · Full detail",
-                                result_selection_label(controller, &row.key, revision)
+                                "{} · {} · Full detail",
+                                result_selection_label(controller, &row.key, revision),
+                                match controller.excerpt(&row.key) {
+                                    Some(crate::context::Coverage::Excerpts { revision, lines }) => {
+                                        if row.fingerprint.is_some_and(|current| revision.0 != current) {
+                                            format!("Stale excerpts ({} ranges)", lines.len())
+                                        } else {
+                                            format!("Excerpt coverage ({} ranges)", lines.len())
+                                        }
+                                    }
+                                    _ => "Full-file coverage".into(),
+                                }
                             )
                         } else {
                             let exclusion = entry.map_or_else(
@@ -1694,6 +1737,15 @@ fn render_occurrence_row(
                 );
                 row_ui.horizontal(|ui| {
                     ui.weak(location);
+                    if let Some(kind) = occurrence.declaration {
+                        ui.label(format!("Rust {kind} declaration"));
+                    } else if let Some(label) = file.symbol_label {
+                        ui.weak(if label.contains("fallback") {
+                            "Text fallback hit"
+                        } else {
+                            "Textual identifier hit (not resolved)"
+                        });
+                    }
                     if !file.admitted {
                         ui.weak("excluded · search-only");
                     }
@@ -1904,6 +1956,94 @@ mod tests {
                 },
             );
         }
+    }
+
+    #[test]
+    fn two_queries_merge_excerpts_and_stale_export_preserves_previous_until_rebuilt() {
+        use crate::{context::Coverage, file_ops::FOOTER};
+        let mut f = Fixture::new(0, false);
+        let source = f._temp.path().join("synthetic project/src/module.rs");
+        let refresh = |f: &mut Fixture| {
+            f.controller.refresh(&f.output);
+            while f.controller.is_scanning() {
+                f.controller.poll(&f.output);
+                if f.controller.is_scanning() {
+                    f.wake.recv_timeout(TIMEOUT).unwrap();
+                }
+            }
+            f.search.poll(&f.controller, &f.ctx);
+        };
+        let generate = |f: &mut Fixture| {
+            f.controller
+                .generate(f.output.clone(), String::new(), Vec::new(), false);
+            while f.controller.export.is_some() {
+                f.controller.poll(&f.output);
+                if f.controller.export.is_some() {
+                    f.wake.recv_timeout(TIMEOUT).unwrap();
+                }
+            }
+            fs::read_to_string(&f.output).unwrap()
+        };
+        let apply = |f: &mut Fixture, rebuild| {
+            f.search.job.as_ref().unwrap().apply_coverage(
+                &mut f.controller,
+                Action::Add,
+                Target::AllAdmitted,
+                Some(0),
+                rebuild,
+            )
+        };
+        let original = "é header\r\nalpha\r\nbeta\r\nhidden\r\nlast";
+        fs::write(&source, original).unwrap();
+        refresh(&mut f);
+        f.run_query("alpha", Mode::Content);
+        assert_eq!(apply(&mut f, false), Ok(1));
+        f.run_query("beta", Mode::Content);
+        assert_eq!(apply(&mut f, false), Ok(1));
+        let key = RelativeKey::new(std::path::Path::new("src/module.rs")).unwrap();
+        let tag = key.as_path().to_str().unwrap();
+        let expected = format!(
+            concat!(
+                "<{0}>\n",
+                "[{0}: omitted lines 1-1]\n",
+                "[{0}: original lines 2-3]\n",
+                "alpha\r\nbeta\r\n",
+                "[{0}: omitted lines 4-5]\n",
+                "\n</{0}>\n\n{1}"
+            ),
+            tag, FOOTER
+        );
+        assert_eq!(generate(&mut f), expected);
+
+        // Same length, different original bytes; refresh retains the old origin.
+        let original_coverage = f.controller.excerpt(&key).cloned().unwrap();
+        let changed = original.replace("hidden", "edited");
+        fs::write(&source, &changed).unwrap();
+        refresh(&mut f);
+        assert_eq!(f.controller.excerpt(&key), Some(&original_coverage));
+        assert_eq!(generate(&mut f), expected);
+        assert!(f.controller.export_status.contains("stored fingerprint"));
+        f.run_query("beta", Mode::Content);
+        assert!(apply(&mut f, false).unwrap_err().contains("stale"));
+        assert_eq!(apply(&mut f, true), Ok(1));
+        assert!(generate(&mut f).contains(&format!("[{tag}: original lines 3-3]\nbeta\r\n")));
+        // A successful export invalidates old search actions (artifact exclusion).
+        assert_eq!(
+            apply(&mut f, false),
+            Err("Search results are not ready or are stale.")
+        );
+        f.controller.choose(key.clone(), true);
+        f.search.poll(&f.controller, &f.ctx);
+        f.run_query("beta", Mode::Content);
+        assert_eq!(apply(&mut f, false), Ok(1));
+        assert!(!matches!(
+            f.controller.excerpt(&key),
+            Some(Coverage::Excerpts { .. })
+        ));
+        assert_eq!(
+            generate(&mut f),
+            format!("<{tag}>\n{changed}\n</{tag}>\n\n{FOOTER}")
+        );
     }
 
     fn key(path: &str) -> RelativeKey {

@@ -16,9 +16,11 @@ mod presets;
 mod preview_job;
 mod profiles;
 mod publication;
+mod rust_syntax;
 mod search;
 mod search_job;
 mod source_read;
+mod source_span;
 mod tree;
 mod utils;
 

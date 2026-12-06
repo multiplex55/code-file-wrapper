@@ -87,6 +87,7 @@ pub(crate) struct Controller {
     index: BTreeMap<RelativeKey, usize>,
     file_choices: BTreeMap<RelativeKey, bool>,
     search_choices: BTreeMap<RelativeKey, crate::search::Revision>,
+    excerpts: BTreeMap<RelativeKey, Coverage>,
     folder_rules: BTreeMap<RelativeKey, bool>,
     selected: BTreeSet<RelativeKey>,
     inherit: bool,
@@ -131,6 +132,7 @@ impl Controller {
             index: BTreeMap::new(),
             file_choices: BTreeMap::new(),
             search_choices: BTreeMap::new(),
+            excerpts: BTreeMap::new(),
             folder_rules: BTreeMap::new(),
             selected: BTreeSet::new(),
             inherit: true,
@@ -349,6 +351,7 @@ impl Controller {
                 if different || only.is_some() {
                     self.file_choices.clear();
                     self.search_choices.clear();
+                    self.excerpts.clear();
                     self.folder_rules.clear();
                     self.inherit = only.is_none();
                 }
@@ -532,7 +535,8 @@ impl Controller {
 
     fn prune_removed_choices(&mut self) {
         let index = &self.index;
-        self.file_choices.retain(|key, _| index.contains_key(key));
+        self.file_choices
+            .retain(|key, _| index.contains_key(key) || self.excerpts.contains_key(key));
         self.search_choices.retain(|key, _| index.contains_key(key));
         let index = &self.index;
         let rows = &self.rows;
@@ -633,6 +637,7 @@ impl Controller {
         }
         self.file_choices.insert(key.clone(), selected);
         self.search_choices.remove(&key);
+        self.excerpts.remove(&key);
         if selected {
             if self.selected.insert(key) {
                 self.selection_revision = self.selection_revision.saturating_add(1);
@@ -721,6 +726,8 @@ impl Controller {
         result: &crate::search::Results,
         action: crate::search_job::Action,
         target: crate::search_job::Target<'_>,
+        excerpt_radius: Option<usize>,
+        rebuild: bool,
     ) -> Result<usize, &'static str> {
         use crate::search_job::{Action, Target};
         let revision = result.revision;
@@ -750,25 +757,85 @@ impl Controller {
         if keys.is_empty() || (action == Action::Toggle && keys.len() != 1) {
             return Err("Choose eligible matches (exactly one for Toggle).");
         }
+        let mut changes = Vec::with_capacity(keys.len());
+        for row in result.rows.iter().filter(|row| keys.contains(&row.key)) {
+            let key = &row.key;
+            let include = match action {
+                Action::Add | Action::Replace => true,
+                Action::Remove => false,
+                Action::Toggle => !self.selected(key),
+            };
+            let mut coverage = None;
+            if let Some(radius) = excerpt_radius.filter(|_| include) {
+                let existing = (action != Action::Replace)
+                    .then(|| self.excerpts.get(key))
+                    .flatten();
+                // Existing whole-file inclusion subsumes an additive excerpt.
+                if action == Action::Replace || !self.selected(key) || existing.is_some() {
+                    let Coverage::Excerpts {
+                        revision,
+                        mut lines,
+                    } = row.excerpt(radius)?
+                    else {
+                        unreachable!("excerpt action returns excerpt coverage")
+                    };
+                    if let Some(Coverage::Excerpts {
+                        revision: old,
+                        lines: previous,
+                    }) = existing
+                    {
+                        if !rebuild {
+                            if *old != revision {
+                                return Err("Stored excerpts are stale. Enable Rebuild excerpts and apply freshly rerun results, or add whole current files.");
+                            }
+                            lines.extend_from_slice(previous);
+                            lines = crate::source_span::merge(lines);
+                        }
+                    }
+                    if lines.len() > 4096 {
+                        return Err("Too many accumulated excerpt ranges; rebuild with a narrower query or choose whole files.");
+                    }
+                    coverage = Some(Coverage::Excerpts { revision, lines });
+                }
+            }
+            changes.push((key.clone(), include, coverage));
+        }
         if action == Action::Replace {
             self.file_choices.clear();
             self.search_choices.clear();
+            self.excerpts.clear();
             self.folder_rules.clear();
             self.inherit = false;
         }
         let count = keys.len();
-        for key in keys {
-            let include = match action {
-                Action::Add | Action::Replace => true,
-                Action::Remove => false,
-                Action::Toggle => !self.selected(&key),
-            };
+        for (key, include, coverage) in changes {
+            if let Some(coverage) = coverage {
+                self.excerpts.insert(key.clone(), coverage);
+            } else {
+                self.excerpts.remove(&key);
+            }
             self.search_choices.insert(key.clone(), revision);
             self.file_choices.insert(key, include);
         }
         self.recompute_selected();
         self.changed();
         Ok(count)
+    }
+
+    pub fn excerpt(&self, key: &RelativeKey) -> Option<&Coverage> {
+        self.excerpts.get(key)
+    }
+
+    pub fn unavailable_excerpt(&self) -> Option<&RelativeKey> {
+        self.excerpts.keys().find(|key| !self.selected(key))
+    }
+
+    pub fn discard_unavailable_excerpt(&mut self, key: &RelativeKey) {
+        if !self.selected(key) && self.excerpts.remove(key).is_some() {
+            self.file_choices.remove(key);
+            self.search_choices.remove(key);
+            self.changed();
+        }
     }
 
     /// A folder rule affects every current and later eligible descendant,
@@ -782,6 +849,8 @@ impl Controller {
         self.file_choices
             .retain(|key, _| !key.as_path().starts_with(folder.as_path()));
         self.search_choices
+            .retain(|key, _| !key.as_path().starts_with(folder.as_path()));
+        self.excerpts
             .retain(|key, _| !key.as_path().starts_with(folder.as_path()));
         self.folder_rules
             .retain(|key, _| !key.as_path().starts_with(folder.as_path()));
@@ -800,6 +869,7 @@ impl Controller {
         }
         self.file_choices.clear();
         self.search_choices.clear();
+        self.excerpts.clear();
         self.folder_rules.clear();
         self.inherit = false;
         if include_file {
@@ -819,6 +889,7 @@ impl Controller {
         }
         self.file_choices.clear();
         self.search_choices.clear();
+        self.excerpts.clear();
         self.folder_rules.clear();
         self.inherit = false;
         self.file_choices.extend(
@@ -843,6 +914,7 @@ impl Controller {
         }
         self.file_choices.clear();
         self.search_choices.clear();
+        self.excerpts.clear();
         self.folder_rules.clear();
         self.inherit = true;
         self.recompute_selected();
@@ -876,6 +948,13 @@ impl Controller {
                 "Destination changed; review the refreshed selection and Generate again.".into();
             return;
         }
+        if let Some(key) = self.unavailable_excerpt() {
+            self.export_status = format!(
+                "Excerpt source {:?} is unavailable; restore and refresh it, or discard the unavailable selection in Repository search.",
+                key.as_path()
+            );
+            return;
+        }
         let root = self.root.as_ref().unwrap();
         let request = TagGenerationRequest {
             root_dir: root.path.clone(),
@@ -886,7 +965,7 @@ impl Controller {
                     .iter()
                     .map(|key| Selection {
                         key: key.clone(),
-                        coverage: Coverage::Full,
+                        coverage: self.excerpts.get(key).cloned().unwrap_or(Coverage::Full),
                         detail: None,
                     })
                     .collect(),
