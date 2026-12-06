@@ -1,6 +1,6 @@
 //! Persistent project, draft and result state. Catalog rows are not selection intent.
 use crate::{
-    app_job::{resolve_drop, DropInput, ExportJob, Job},
+    app_job::{resolve_drop, DropInput, ExportJob, Job, ResultAction, ResultActionJob},
     catalog::{
         Counts, Entry, EntryKind, EntryState, Outcome, ResolvedRoot, Revision, ScanEvent,
         ScanRequest, ScanRoot, ScanUpdate,
@@ -71,6 +71,21 @@ pub(crate) struct Saved {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ResultActionState {
+    Running,
+    Succeeded(String),
+    Failed(String),
+    Cancelled,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ResultActionStatus {
+    pub action: ResultAction,
+    pub path: Option<PathBuf>,
+    pub state: ResultActionState,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum SelectionSource {
     ManualFile { include: bool },
     FolderRule { folder: RelativeKey, include: bool },
@@ -128,6 +143,8 @@ pub(crate) struct Controller {
     pub draft: u64,
     pub saved: Option<Saved>,
     pub export_status: String,
+    pub result_action: Option<ResultActionJob>,
+    pub result_action_status: Option<ResultActionStatus>,
     artifacts: BTreeSet<PathBuf>,
     pub closing: bool,
 }
@@ -184,6 +201,8 @@ impl Controller {
             draft: 0,
             saved: None,
             export_status: String::new(),
+            result_action: None,
+            result_action_status: None,
             artifacts: BTreeSet::new(),
             closing: false,
         })
@@ -349,6 +368,16 @@ impl Controller {
         if let Some(result) = self.export.as_ref().and_then(|job| job.work.poll()) {
             let job = self.export.take().unwrap();
             self.finish_export(job.id, job.draft, result.and_then(|r| r));
+        }
+        if let Some(result) = self.result_action.as_ref().and_then(|job| job.work.poll()) {
+            let job = self.result_action.take().unwrap();
+            let cancelled = job.work.cancel.is_cancelled();
+            self.finish_result_action(
+                job.action,
+                Some(job.path),
+                cancelled,
+                result.and_then(|r| r),
+            );
         }
         if self.closing {
             return None;
@@ -1075,6 +1104,7 @@ impl Controller {
     pub fn can_export(&self, output: &Path) -> bool {
         !self.closing
             && self.export.is_none()
+            && self.result_action.is_none()
             && self.preview_job.is_none()
             && self.scan.is_none()
             && self.drop_job.is_none()
@@ -1119,6 +1149,71 @@ impl Controller {
             }
             Err(err) => self.export_status = format!("Cannot start export: {err}"),
         }
+    }
+
+    pub fn run_result_action(&mut self, action: ResultAction) {
+        if self.closing || self.export.is_some() || self.result_action.is_some() {
+            return;
+        }
+        let Some((path, artifact)) = self.saved.as_ref().map(|saved| {
+            let artifact = saved.summary.published_artifact.clone();
+            let path = artifact
+                .as_ref()
+                .map(|artifact| artifact.path.clone())
+                .unwrap_or_else(|| saved.summary.output_path.clone());
+            (path, artifact)
+        }) else {
+            self.result_action_status = Some(ResultActionStatus {
+                action,
+                path: None,
+                state: ResultActionState::Failed(
+                    "No successful output artifact is available.".into(),
+                ),
+            });
+            return;
+        };
+        self.result_action_status = Some(ResultActionStatus {
+            action,
+            path: Some(path.clone()),
+            state: ResultActionState::Running,
+        });
+        match ResultActionJob::start(action, path.clone(), artifact, self.wake.clone()) {
+            Ok(job) => self.result_action = Some(job),
+            Err(error) => {
+                self.result_action_status = Some(ResultActionStatus {
+                    action,
+                    path: Some(path),
+                    state: ResultActionState::Failed(error.to_string()),
+                });
+            }
+        }
+    }
+
+    pub fn cancel_result_action(&self) {
+        if let Some(job) = &self.result_action {
+            job.work.cancel.cancel();
+        }
+    }
+
+    fn finish_result_action(
+        &mut self,
+        action: ResultAction,
+        path: Option<PathBuf>,
+        cancelled: bool,
+        result: io::Result<String>,
+    ) {
+        let state = match result {
+            Ok(message) => ResultActionState::Succeeded(message),
+            Err(error) if cancelled && error.kind() == io::ErrorKind::Interrupted => {
+                ResultActionState::Cancelled
+            }
+            Err(error) => ResultActionState::Failed(error.to_string()),
+        };
+        self.result_action_status = Some(ResultActionStatus {
+            action,
+            path,
+            state,
+        });
     }
 
     fn package_request(
@@ -1271,6 +1366,7 @@ impl Controller {
                 self.artifacts.insert(summary.output_path.clone());
                 self.search_catalog_epoch = self.search_catalog_epoch.saturating_add(1);
                 self.saved = Some(Saved { draft, summary });
+                self.result_action_status = None;
                 self.export_status = "Export saved.".into();
             }
             Err(err) if err.kind() == io::ErrorKind::Interrupted => {
@@ -1288,6 +1384,7 @@ impl Controller {
         if let Some(job) = &self.export {
             job.work.cancel.cancel();
         }
+        self.cancel_result_action();
     }
 }
 
@@ -1295,6 +1392,9 @@ impl Drop for Controller {
     fn drop(&mut self) {
         self.close();
         if let Some(job) = &mut self.export {
+            job.work.join();
+        }
+        if let Some(job) = &mut self.result_action {
             job.work.join();
         }
     }
@@ -1384,6 +1484,7 @@ mod tests {
                 if self.app.scan.is_none()
                     && self.app.drop_job.is_none()
                     && self.app.export.is_none()
+                    && self.app.result_action.is_none()
                     && !self.app.preview_busy()
                 {
                     break;
@@ -1538,6 +1639,96 @@ mod tests {
     }
 
     #[test]
+    fn missing_last_artifact_action_fails_separately_without_regenerating() {
+        let mut f = Fixture::new();
+        f.load();
+        f.app
+            .generate(f.output.clone(), "synthetic instructions".into(), false);
+        f.settle();
+
+        let saved = f.app.saved.as_ref().unwrap().summary.clone();
+        fs::remove_file(&saved.output_path).unwrap();
+        f.app.export_status = "Newer draft is still available.".into();
+        f.app.run_result_action(ResultAction::OpenFile);
+        f.settle();
+
+        assert_eq!(f.app.saved.as_ref().unwrap().summary, saved);
+        assert!(
+            !f.output.exists(),
+            "result action must not regenerate output"
+        );
+        assert_eq!(f.app.export_status, "Newer draft is still available.");
+        let status = f.app.result_action_status.as_ref().unwrap();
+        assert_eq!(status.action, ResultAction::OpenFile);
+        assert_eq!(status.path.as_deref(), Some(saved.output_path.as_path()));
+        assert!(matches!(
+            &status.state,
+            ResultActionState::Failed(message) if message.contains("no longer exists")
+        ));
+    }
+
+    #[test]
+    fn result_action_does_not_copy_a_replacement_at_the_saved_path() {
+        let mut f = Fixture::new();
+        f.load();
+        f.app.generate(f.output.clone(), String::new(), false);
+        f.settle();
+
+        let saved = f.app.saved.as_ref().unwrap().summary.clone();
+        let replacement = f.app.cwd.join("replacement.txt");
+        fs::rename(&saved.output_path, &replacement).unwrap();
+        fs::write(&saved.output_path, "synthetic replacement artifact").unwrap();
+        f.app.run_result_action(ResultAction::CopyContents);
+        f.settle();
+
+        assert_eq!(f.app.saved.as_ref().unwrap().summary, saved);
+        assert_eq!(
+            fs::read_to_string(&saved.output_path).unwrap(),
+            "synthetic replacement artifact"
+        );
+        let status = f.app.result_action_status.as_ref().unwrap();
+        assert!(matches!(
+            &status.state,
+            ResultActionState::Failed(message) if message.contains("replaced")
+        ));
+    }
+
+    #[test]
+    fn clipboard_action_failure_keeps_the_saved_artifact_and_export_status() {
+        let mut f = Fixture::new();
+        f.load();
+        f.app.generate(f.output.clone(), String::new(), false);
+        f.settle();
+
+        let saved = f.app.saved.as_ref().unwrap().summary.clone();
+        let export_status = "A newer export failed.".to_owned();
+        f.app.export_status = export_status.clone();
+        let path = saved.output_path.clone();
+        f.app.result_action_status = Some(ResultActionStatus {
+            action: ResultAction::CopyContents,
+            path: Some(path.clone()),
+            state: ResultActionState::Running,
+        });
+        f.app.result_action = Some(ResultActionJob {
+            action: ResultAction::CopyContents,
+            path,
+            work: Job::start(f.app.wake.clone(), |_| {
+                Err(io::Error::other("synthetic clipboard failure"))
+            })
+            .unwrap(),
+        });
+        f.settle();
+
+        assert_eq!(f.app.saved.as_ref().unwrap().summary, saved);
+        assert_eq!(f.app.export_status, export_status);
+        assert!(matches!(
+            &f.app.result_action_status.as_ref().unwrap().state,
+            ResultActionState::Failed(error) if error.contains("synthetic clipboard failure")
+        ));
+        assert!(f.output.exists());
+    }
+
+    #[test]
     fn repeated_final_composition_is_embedded_verbatim_once() {
         let mut f = Fixture::new();
         f.load();
@@ -1588,6 +1779,8 @@ mod tests {
                 detail: Default::default(),
                 recursive: false,
                 counts: Default::default(),
+                elapsed: Duration::ZERO,
+                published_artifact: None,
             }),
         );
         assert!(f.app.saved.is_none());
@@ -1717,6 +1910,8 @@ mod tests {
                 detail: Default::default(),
                 recursive: false,
                 counts: Default::default(),
+                elapsed: Duration::ZERO,
+                published_artifact: None,
             }),
         );
         let saved = f.app.saved.as_ref().unwrap();

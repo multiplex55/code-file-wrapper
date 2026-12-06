@@ -269,6 +269,8 @@ mod tests {
             counts: Default::default(),
             recursive: false,
             clipboard: crate::context::SecondaryStatus::Failed("synthetic error".into()),
+            elapsed: std::time::Duration::ZERO,
+            published_artifact: None,
             detail: Default::default(),
         };
         assert_eq!(

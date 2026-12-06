@@ -19,11 +19,20 @@ pub(crate) struct Identity(u64, u64);
 pub(crate) struct Stamp {
     pub(crate) identity: Identity,
     pub(crate) links: u64,
-    size: u64,
+    pub(crate) size: u64,
     modified: SystemTime,
 }
 
 pub(crate) type Fingerprint = [u8; 32];
+
+/// Evidence captured from the file handle that was atomically committed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PublishedArtifact {
+    pub(crate) path: PathBuf,
+    pub(crate) identity: Identity,
+    pub(crate) size: u64,
+    pub(crate) fingerprint: Fingerprint,
+}
 
 /// Shared across preview planning, render passes and source revalidation.
 #[derive(Debug)]
@@ -528,7 +537,7 @@ impl Destination {
         expected_bytes: Fingerprint,
         cancel: &Cancellation,
         verifying_temporary: impl FnOnce() -> io::Result<()>,
-    ) -> io::Result<()> {
+    ) -> io::Result<PublishedArtifact> {
         temporary.check()?;
         if inspect(temporary.file())? != finalized {
             return Err(unsafe_path("temporary export changed after finalization"));
@@ -550,6 +559,7 @@ impl Destination {
         cancel.check()?;
         // tempfile uses an atomic replacing rename on Windows and Unix.
         // No portable compare-and-replace rename exists for an existing name.
+        let published_path = self.path.clone();
         let file = temporary.file.take().unwrap();
         let replacing = self.existing.is_some();
         // MoveFileExW cannot replace an open target on Windows. Keep the
@@ -561,7 +571,18 @@ impl Destination {
             file.persist_noclobber(&self.path)
         };
         match result {
-            Ok(_) => Ok(()),
+            Ok(committed_file) => {
+                // `persist` returns the live handle for the renamed temp file.
+                // Capture its identity, not a later path lookup that could
+                // already refer to an external replacement.
+                let committed = inspect(&committed_file).unwrap_or(finalized);
+                Ok(PublishedArtifact {
+                    path: published_path,
+                    identity: committed.identity,
+                    size: finalized.size,
+                    fingerprint: expected_bytes,
+                })
+            }
             Err(err) => {
                 temporary.file = Some(err.file);
                 Err(err.error)

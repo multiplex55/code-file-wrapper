@@ -125,6 +125,101 @@ impl ExportJob {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ResultAction {
+    OpenFile,
+    OpenFolder,
+    CopyContents,
+    CopyPath,
+}
+
+impl ResultAction {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::OpenFile => "Open file",
+            Self::OpenFolder => "Open containing folder",
+            Self::CopyContents => "Copy contents",
+            Self::CopyPath => "Copy path",
+        }
+    }
+}
+
+pub(crate) struct ResultActionJob {
+    pub action: ResultAction,
+    pub path: PathBuf,
+    pub work: Job<io::Result<String>>,
+}
+
+impl ResultActionJob {
+    pub fn start(
+        action: ResultAction,
+        path: PathBuf,
+        published_artifact: Option<crate::publication::PublishedArtifact>,
+        wake: Arc<dyn Fn() + Send + Sync>,
+    ) -> io::Result<Self> {
+        let target_path = path.clone();
+        let work = Job::start(wake, move |cancel| {
+            cancel.check()?;
+            match action {
+                ResultAction::CopyContents => {
+                    crate::utils::copy_artifact_to_clipboard(
+                        &target_path,
+                        crate::utils::ArtifactClipboardKind::Contents,
+                        published_artifact.as_ref(),
+                        cancel,
+                    )?;
+                    Ok("Output contents copied.".into())
+                }
+                ResultAction::CopyPath => {
+                    crate::utils::copy_artifact_to_clipboard(
+                        &target_path,
+                        crate::utils::ArtifactClipboardKind::AbsolutePath,
+                        published_artifact.as_ref(),
+                        cancel,
+                    )?;
+                    Ok("Absolute output path copied as plain text.".into())
+                }
+                ResultAction::OpenFile => {
+                    crate::utils::open_file_with_default(
+                        &target_path,
+                        published_artifact.as_ref(),
+                        cancel,
+                    )?;
+                    Ok("Output file open request accepted.".into())
+                }
+                ResultAction::OpenFolder => {
+                    let outcome = crate::utils::reveal_artifact_with_default(
+                        &target_path,
+                        published_artifact.as_ref(),
+                        cancel,
+                    )?;
+                    Ok(match outcome {
+                        crate::utils::RevealOutcome::SelectedInExplorer => {
+                            "Output file selection request launched in Explorer.".into()
+                        }
+                        crate::utils::RevealOutcome::OpenedFolder {
+                            artifact_missing: true,
+                            ..
+                        } => "Output file is missing; containing-folder open request accepted."
+                            .into(),
+                        crate::utils::RevealOutcome::OpenedFolder {
+                            selection_error: Some(error),
+                            ..
+                        } => format!(
+                            "Explorer selection was unavailable; containing-folder open request accepted: {error}"
+                        ),
+                        crate::utils::RevealOutcome::OpenedFolder {
+                            artifact_missing: false,
+                            selection_error: None,
+                        } => "Containing-folder open request accepted.".into(),
+                    })
+                }
+            }
+        })?;
+        Ok(Self { action, path, work })
+    }
+}
+
 pub(crate) enum DropInput {
     Folder(PathBuf),
     Files {

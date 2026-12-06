@@ -1,7 +1,9 @@
 //! Owned egui application; project actions and export actions are independent.
 use crate::{
-    app_controller::{parse_path, Controller, SelectionSource},
-    app_job::{ExportStage, Job},
+    app_controller::{
+        parse_path, Controller, ResultActionState, ResultActionStatus, SelectionSource,
+    },
+    app_job::{ExportStage, Job, ResultAction},
     catalog::{Entry, EntryKind, EntryState, ResolvedRoot},
     catalog_policy::Reason,
     context::{Cancellation, Detail, Progress, RelativeKey, SecondaryStatus},
@@ -59,6 +61,7 @@ pub(crate) struct ContextApp {
     preview: PreviewState,
     package_page: usize,
     duplicate_group: usize,
+    skip_diagnostics_page: usize,
     group_can_save: bool,
     group_save_status: Option<String>,
     legacy_presets_can_edit: bool,
@@ -197,6 +200,7 @@ impl ContextApp {
             preview: PreviewState::default(),
             package_page: 0,
             duplicate_group: 0,
+            skip_diagnostics_page: 0,
             group_can_save: group_load.can_save,
             group_save_status: group_load.issue,
             legacy_presets_can_edit: preset_load.can_edit,
@@ -450,6 +454,8 @@ impl ContextApp {
         let instructions_valid =
             self.final_instructions.is_custom() || self.composed_instructions.issues.is_empty();
         let mut action = None;
+        let mut result_action = None;
+        let mut cancel_result_action = false;
         ui.horizontal_wrapped(|ui| {
             let ready = self.model.can_export(&output) && instructions_valid;
             if ui
@@ -490,18 +496,53 @@ impl ContextApp {
                 action = Some(ui.input(|i| i.modifiers.shift));
             }
             if let Some(job) = &self.model.export {
-                ui.spinner();
-                ui.label(match *job.stage.lock().unwrap() {
-                    ExportStage::Preparing => "Preparing…".into(),
-                    ExportStage::Engine(Progress::Planning { candidates }) => {
-                        format!("Preparing… {candidates} files checked")
+                let stage = *job.stage.lock().unwrap();
+                ui.label(match stage {
+                    ExportStage::Preparing => "Preparing export…".into(),
+                    ExportStage::Engine(Progress::Planning {
+                        processed,
+                        total: None,
+                    }) => format!("Preparing… {processed} matching entries found; total unknown"),
+                    ExportStage::Engine(Progress::Planning {
+                        processed,
+                        total: Some(total),
+                    }) => format!("Preparing… {processed}/{total} selected entries checked"),
+                    ExportStage::Engine(Progress::Analyzing { processed, total }) => {
+                        format!("Analyzing duplicates… {processed}/{total} entries")
                     }
                     ExportStage::Engine(Progress::Rendering { processed, total }) => {
-                        format!("Writing… {processed}/{total} files processed")
+                        format!("Writing… {processed}/{total} selected entries processed")
                     }
-                    ExportStage::Engine(Progress::Publishing) => "Finalizing…".into(),
-                    ExportStage::Copying => "Saved; copying…".into(),
+                    ExportStage::Engine(Progress::Publishing) => {
+                        "Finalizing and publishing…".into()
+                    }
+                    ExportStage::Copying => "Saved; copying output contents…".into(),
                 });
+                match stage {
+                    ExportStage::Preparing
+                    | ExportStage::Engine(Progress::Planning { total: None, .. })
+                    | ExportStage::Engine(Progress::Publishing)
+                    | ExportStage::Copying => {
+                        ui.spinner();
+                    }
+                    ExportStage::Engine(Progress::Planning {
+                        processed,
+                        total: Some(total),
+                    })
+                    | ExportStage::Engine(Progress::Analyzing { processed, total })
+                    | ExportStage::Engine(Progress::Rendering { processed, total }) => {
+                        let fraction = if total == 0 {
+                            1.0
+                        } else {
+                            (processed as f32 / total as f32).clamp(0.0, 1.0)
+                        };
+                        ui.add(
+                            egui::ProgressBar::new(fraction)
+                                .desired_width(110.0)
+                                .text(format!("{processed}/{total}")),
+                        );
+                    }
+                }
                 if ui.button("Cancel").clicked() {
                     job.work.cancel.cancel();
                 }
@@ -521,7 +562,7 @@ impl ContextApp {
                 .generate(output, self.final_instructions.text().to_owned(), copy);
         }
         if self.model.closing {
-            ui.label("Closing after export cleanup…");
+            ui.label("Closing after background-work cleanup…");
         }
         if !self.model.export_status.is_empty() {
             ui.label(&self.model.export_status);
@@ -531,20 +572,31 @@ impl ContextApp {
         }
         if let Some(saved) = &self.model.saved {
             let result = &saved.summary;
+            let skipped = result.detail.skips.len();
+            let not_supplied = result.detail.selected.saturating_sub(
+                result
+                    .counts
+                    .files_written
+                    .saturating_add(result.detail.aliases.len()),
+            );
             ui.label(format!(
-                "Last saved: {} ({} selected, {} bodies, {} aliases, {} not supplied; {})",
+                "Last successful artifact: {}",
                 result.output_path.display(),
+            ));
+            ui.label(format!(
+                "{} selected sources; {} bodies; {} aliases; {} skipped ({} not supplied, {} read skips); {} bytes ({}); completed in {:.2}s",
                 result.detail.selected,
                 result.counts.files_written,
                 result.detail.aliases.len(),
-                result
-                    .detail
-                    .selected
-                    .saturating_sub(result.counts.files_written + result.detail.aliases.len()),
-                format_bytes(result.detail.package_bytes as u64)
+                skipped,
+                not_supplied,
+                result.counts.files_skipped,
+                result.detail.package_bytes,
+                format_bytes(result.detail.package_bytes as u64),
+                result.elapsed.as_secs_f64(),
             ));
             if saved.draft != self.model.draft {
-                ui.label("Draft differs from this export.");
+                ui.label("Draft differs from this export; result actions still use the last successful artifact.");
             }
             match &result.clipboard {
                 SecondaryStatus::NotRequested => {}
@@ -558,6 +610,56 @@ impl ContextApp {
                     );
                 }
             }
+            if !result.detail.skips.is_empty() {
+                show_skip_diagnostics(ui, &result.detail.skips, &mut self.skip_diagnostics_page);
+            }
+            ui.label("These actions use the last successful artifact and never regenerate output.");
+            let result_actions_enabled = self.model.export.is_none()
+                && self.model.result_action.is_none()
+                && !self.model.closing;
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .add_enabled(result_actions_enabled, egui::Button::new("Open file"))
+                    .clicked()
+                {
+                    result_action = Some(ResultAction::OpenFile);
+                }
+                if ui
+                    .add_enabled(
+                        result_actions_enabled,
+                        egui::Button::new("Open containing folder"),
+                    )
+                    .clicked()
+                {
+                    result_action = Some(ResultAction::OpenFolder);
+                }
+                if ui
+                    .add_enabled(result_actions_enabled, egui::Button::new("Copy contents"))
+                    .clicked()
+                {
+                    result_action = Some(ResultAction::CopyContents);
+                }
+                if ui
+                    .add_enabled(result_actions_enabled, egui::Button::new("Copy path"))
+                    .clicked()
+                {
+                    result_action = Some(ResultAction::CopyPath);
+                }
+                if self.model.result_action.is_some() && ui.button("Cancel action").clicked() {
+                    cancel_result_action = true;
+                }
+            });
+            if let Some(status) = &self.model.result_action_status {
+                show_result_action_status(ui, status);
+            }
+        } else {
+            ui.label("Generate an export to enable actions for the last successful artifact.");
+        }
+        if let Some(result_action) = result_action {
+            self.model.run_result_action(result_action);
+        }
+        if cancel_result_action {
+            self.model.cancel_result_action();
         }
     }
 
@@ -3254,13 +3356,77 @@ fn detection_summary(report: &DetectionReport) -> String {
     }
 }
 
+fn show_result_action_status(ui: &mut egui::Ui, status: &ResultActionStatus) {
+    let target = status
+        .path
+        .as_ref()
+        .map(|path| path.display().to_string())
+        .unwrap_or_else(|| "no successful artifact".into());
+    match &status.state {
+        ResultActionState::Running => {
+            ui.spinner();
+            ui.label(format!("{}: working on {target}…", status.action.label()));
+        }
+        ResultActionState::Succeeded(message) => {
+            ui.label(format!(
+                "{}: {message} Target: {target}",
+                status.action.label()
+            ));
+        }
+        ResultActionState::Failed(error) => {
+            ui.colored_label(
+                ui.visuals().error_fg_color,
+                format!("{} failed for {target}: {error}", status.action.label()),
+            );
+        }
+        ResultActionState::Cancelled => {
+            ui.label(format!("{} cancelled for {target}.", status.action.label()));
+        }
+    }
+}
+
+fn show_skip_diagnostics(
+    ui: &mut egui::Ui,
+    skips: &std::collections::BTreeMap<RelativeKey, &'static str>,
+    page: &mut usize,
+) {
+    const PAGE_SIZE: usize = 20;
+    let page_count = skips.len().saturating_add(PAGE_SIZE - 1) / PAGE_SIZE;
+    *page = (*page).min(page_count.saturating_sub(1));
+    ui.collapsing(format!("Skipped input details ({})", skips.len()), |ui| {
+        ui.horizontal(|ui| {
+            if ui
+                .add_enabled(*page > 0, egui::Button::new("Previous"))
+                .clicked()
+            {
+                *page -= 1;
+            }
+            ui.label(format!("Page {} of {page_count}", *page + 1));
+            if ui
+                .add_enabled(*page + 1 < page_count, egui::Button::new("Next"))
+                .clicked()
+            {
+                *page += 1;
+            }
+        });
+        let start = *page * PAGE_SIZE;
+        egui::ScrollArea::vertical()
+            .max_height(120.0)
+            .show(ui, |ui| {
+                for (key, reason) in skips.iter().skip(start).take(PAGE_SIZE) {
+                    ui.label(format!("{:?} — {reason}", key.as_path()));
+                }
+            });
+    });
+}
+
 impl eframe::App for ContextApp {
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
         if ctx.input(|i| i.viewport().close_requested()) {
             self.model.close();
             self.preview.clear();
             self.search.cancel();
-            if self.model.export.is_some() {
+            if self.model.export.is_some() || self.model.result_action.is_some() {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             }
         }
@@ -3274,7 +3440,7 @@ impl eframe::App for ContextApp {
         self.sync_instruction_composition();
         self.search.poll(&self.model, ctx);
         self.sync_preview_target(ctx);
-        if self.model.closing && self.model.export.is_none() {
+        if self.model.closing && self.model.export.is_none() && self.model.result_action.is_none() {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
         if let Some(size) = ctx.input(|i| i.viewport().inner_rect.map(|r| r.size())) {
@@ -3297,7 +3463,7 @@ impl eframe::App for ContextApp {
         }
         let modal_open = self.manage_groups || self.manage_templates;
         let shortcuts = !modal_open && !self.model.closing && !ctx.wants_keyboard_input();
-        if shortcuts && self.model.export.is_none() {
+        if shortcuts && self.model.export.is_none() && self.model.result_action.is_none() {
             if ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::O)) {
                 self.browse();
             }
@@ -3483,6 +3649,7 @@ mod tests {
         let mut app = ContextApp {
             package_page: 0,
             duplicate_group: 0,
+            skip_diagnostics_page: 0,
             model,
             tree: FileTree::default(),
             tree_widgets: Vec::new(),

@@ -166,8 +166,12 @@ impl Cancellation {
         self.0.store(true, Ordering::Relaxed);
     }
 
+    pub fn is_cancelled(&self) -> bool {
+        self.0.load(Ordering::Relaxed)
+    }
+
     pub fn check(&self) -> io::Result<()> {
-        if self.0.load(Ordering::Relaxed) {
+        if self.is_cancelled() {
             return Err(Error::new(
                 ErrorKind::Interrupted,
                 "context operation cancelled",
@@ -179,8 +183,18 @@ impl Cancellation {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Progress {
-    Planning { candidates: usize },
-    Rendering { processed: usize, total: usize },
+    Planning {
+        processed: usize,
+        total: Option<usize>,
+    },
+    Analyzing {
+        processed: usize,
+        total: usize,
+    },
+    Rendering {
+        processed: usize,
+        total: usize,
+    },
     Publishing,
 }
 

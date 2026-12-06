@@ -24,7 +24,6 @@ use crate::publication::{
     fingerprint, fingerprint_checked, inspect, read_chunks, Destination, DirectoryChain,
     Fingerprint, PreviewBudget, Stamp, TEMP_PREFIX,
 };
-use crate::utils::copy_to_clipboard;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::io::{self, BufWriter, Error, ErrorKind, Read, Write};
@@ -32,6 +31,7 @@ use std::io::{self, BufWriter, Error, ErrorKind, Read, Write};
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 /// Request data needed to generate a tagged output file.
 #[derive(Debug, Clone)]
@@ -154,7 +154,8 @@ fn prepare_plan_with_budget(
                         },
                     );
                     progress(Progress::Planning {
-                        candidates: entries.len(),
+                        processed: entries.len(),
+                        total: None,
                     });
                 },
             )?;
@@ -215,6 +216,7 @@ fn prepare_plan_with_budget(
                     }
                 }
             }
+            let total = entries.len();
             for (index, key) in entries.keys().enumerate() {
                 cancel.check()?;
                 source_path(&root, key).map_err(|error| match entries[key].coverage {
@@ -222,7 +224,8 @@ fn prepare_plan_with_budget(
                     Coverage::Full => error,
                 })?;
                 progress(Progress::Planning {
-                    candidates: index + 1,
+                    processed: index + 1,
+                    total: Some(total),
                 });
             }
             None
@@ -261,6 +264,8 @@ pub struct GenerationSummary {
     pub counts: WriteFolderTagsSummary,
     pub recursive: bool,
     pub clipboard: SecondaryStatus,
+    pub elapsed: Duration,
+    pub(crate) published_artifact: Option<crate::publication::PublishedArtifact>,
     pub(crate) detail: PackageDetail,
 }
 
@@ -382,18 +387,28 @@ pub(crate) fn generate_with_progress(
     package: Option<PackageOptions>,
     copying: impl FnOnce(),
 ) -> io::Result<GenerationSummary> {
+    let started = Instant::now();
     let plan = prepare_bound_plan(&request, cancel, &mut progress, expected_root, package)?;
     let mut result = publish_plan(plan, cancel, progress, |_| Ok(()))?;
     if request.copy_to_clipboard {
         copying();
-        result.clipboard = match cancel
-            .check()
-            .and_then(|()| copy_to_clipboard(&result.output_path.to_string_lossy()))
-        {
+        let copied = cancel.check().and_then(|()| {
+            let artifact = result.published_artifact.as_ref().ok_or_else(|| {
+                Error::other("published output identity is unavailable for clipboard copy")
+            })?;
+            crate::utils::copy_artifact_to_clipboard(
+                &artifact.path,
+                crate::utils::ArtifactClipboardKind::Contents,
+                Some(artifact),
+                cancel,
+            )
+        });
+        result.clipboard = match copied {
             Ok(_) => SecondaryStatus::Succeeded,
             Err(err) => SecondaryStatus::Failed(err.to_string()),
         };
     }
+    result.elapsed = started.elapsed();
     Ok(result)
 }
 
@@ -450,10 +465,11 @@ fn publish_plan(
     let counts = rendered.counts;
     let mut detail = rendered.detail;
     detail.package_hash = expected_bytes;
-    plan.destination
-        .publish(temporary, finalized, expected_bytes, cancel, || {
-            boundary(Boundary::VerifyTemporary)
-        })?;
+    let published_artifact =
+        plan.destination
+            .publish(temporary, finalized, expected_bytes, cancel, || {
+                boundary(Boundary::VerifyTemporary)
+            })?;
     // The publication syscall is the commit point, not the caller's next poll.
     let _ = boundary(Boundary::Committed);
     Ok(GenerationSummary {
@@ -461,6 +477,8 @@ fn publish_plan(
         counts,
         recursive: plan.legacy_recursive.unwrap_or(false),
         clipboard: SecondaryStatus::NotRequested,
+        elapsed: Duration::ZERO,
+        published_artifact: Some(published_artifact),
         detail,
     })
 }
@@ -597,6 +615,20 @@ impl<W: Write> Write for ByteCounter<W> {
     }
 }
 
+fn report_render_progress(
+    progress: &mut impl FnMut(Progress),
+    analyzing: bool,
+    processed: usize,
+    total: usize,
+) {
+    let update = if analyzing {
+        Progress::Analyzing { processed, total }
+    } else {
+        Progress::Rendering { processed, total }
+    };
+    progress(update);
+}
+
 fn render_pass<'a>(
     plan: &'a ExportPlan,
     output: impl Write,
@@ -623,11 +655,10 @@ fn render_pass<'a>(
             detail.skips.insert(key.clone(), reason);
         }
     };
+    let total = plan.entries.len();
     for (index, (key, representation)) in plan.entries.iter().enumerate() {
-        progress(Progress::Rendering {
-            processed: index,
-            total: plan.entries.len(),
-        });
+        // This count is completed entries, not the entry currently being read.
+        report_render_progress(&mut progress, prepass, index, total);
         cancel.check()?;
         let excerpt = matches!(representation.coverage, Coverage::Excerpts { .. });
         let Some(tag) = key.as_path().to_str() else {
@@ -843,6 +874,7 @@ fn render_pass<'a>(
         counts.files_written += 1;
     }
     cancel.check()?;
+    report_render_progress(&mut progress, prepass, total, total);
     if let Some(analysis) = analysis {
         if sources != analysis.sources {
             return Err(Error::other(
@@ -1102,6 +1134,10 @@ mod tests {
             assert!(!exported.contains("syntheticOpaqueOnlyValue"));
             assert_eq!(saved.detail.selected, 2);
             assert_eq!(saved.counts.files_written, 1);
+            assert_eq!(
+                saved.detail.skips.get(&selected("bad.rs").key),
+                Some(&"unsupported encoding")
+            );
             assert_eq!(exported.contains(START), mode != Mode::Disabled);
             assert_eq!(
                 exported.contains("Included: \"a.rs\""),
@@ -1244,7 +1280,11 @@ mod tests {
             request,
             &cancel,
             |progress| {
-                if let Progress::Rendering { processed: 0, .. } = progress {
+                if matches!(
+                    progress,
+                    Progress::Analyzing { processed: 0, .. }
+                        | Progress::Rendering { processed: 0, .. }
+                ) {
                     starts += 1;
                     if starts == 2 {
                         fs::write(root.join("b.rs"), "different").unwrap();
@@ -1374,6 +1414,179 @@ mod tests {
             prepare_plan(&request, &cancel, |_| {}).unwrap_err().kind(),
             ErrorKind::Interrupted
         );
+        Ok(())
+    }
+
+    #[test]
+    fn summary_retains_identity_and_digest_from_the_committed_output_handle() -> io::Result<()> {
+        let temp = tempdir()?;
+        let root = temp.path().canonicalize()?;
+        let output = root.join("published-context.txt");
+        fs::write(root.join("source.rs"), "fn synthetic_published() {}")?;
+
+        let summary = generate_tag_output(request(root, output))?;
+        let evidence = summary
+            .published_artifact
+            .expect("successful publication must retain handle evidence");
+        assert!(evidence.path.is_absolute());
+        let committed = crate::publication::open_file(&summary.output_path)?;
+        let stamp = inspect(&committed)?;
+        assert_eq!(evidence.path, summary.output_path);
+        assert_eq!(evidence.identity, stamp.identity);
+        assert_eq!(evidence.size, stamp.size);
+        assert_eq!(evidence.fingerprint, fingerprint(&committed)?);
+        Ok(())
+    }
+
+    #[test]
+    fn progress_reports_unknown_discovery_and_measured_plan_analyze_and_write_counts(
+    ) -> io::Result<()> {
+        use crate::project_summary::Mode;
+
+        let temp = tempdir()?;
+        let root = temp.path().canonicalize()?;
+        fs::write(root.join("a.rs"), "fn synthetic_a() {}")?;
+        fs::write(root.join("b.rs"), "fn synthetic_b() {}")?;
+
+        let legacy_request = request(root.clone(), root.join("legacy-output.txt"));
+        let mut legacy_progress = Vec::new();
+        let wall_started = Instant::now();
+        let legacy_summary = generate_with_progress(
+            legacy_request,
+            &Cancellation::default(),
+            |progress| legacy_progress.push(progress),
+            None,
+            None,
+            || {},
+        )?;
+        assert!(legacy_summary.elapsed <= wall_started.elapsed());
+        assert_eq!(
+            legacy_progress
+                .iter()
+                .filter_map(|progress| match progress {
+                    Progress::Planning { processed, total } => Some((*processed, *total)),
+                    _ => None,
+                })
+                .collect::<Vec<_>>(),
+            [(1, None), (2, None)]
+        );
+        assert_eq!(
+            legacy_progress
+                .iter()
+                .filter_map(|progress| match progress {
+                    Progress::Rendering { processed, total } => Some((*processed, *total)),
+                    _ => None,
+                })
+                .collect::<Vec<_>>(),
+            [(0, 2), (1, 2), (2, 2)]
+        );
+
+        let mut explicit_request = request(root.clone(), root.join("explicit-output.txt"));
+        explicit_request.selection = SelectionPolicy::Explicit {
+            files: vec![selected("a.rs"), selected("b.rs")],
+            default_detail: Detail::Full,
+            annotate_original_lines: false,
+        };
+        let identity = DirectoryChain::capture(&root)?.leaf();
+        let mut package = package_fixture(Mode::Disabled);
+        package.omit_duplicates = true;
+        let mut explicit_progress = Vec::new();
+        generate_with_progress(
+            explicit_request,
+            &Cancellation::default(),
+            |progress| explicit_progress.push(progress),
+            Some(identity),
+            Some(package),
+            || {},
+        )?;
+        assert_eq!(
+            explicit_progress
+                .iter()
+                .filter_map(|progress| match progress {
+                    Progress::Planning { processed, total } => Some((*processed, *total)),
+                    _ => None,
+                })
+                .collect::<Vec<_>>(),
+            [(1, Some(2)), (2, Some(2))]
+        );
+        assert_eq!(
+            explicit_progress
+                .iter()
+                .filter_map(|progress| match progress {
+                    Progress::Analyzing { processed, total } => Some((*processed, *total)),
+                    _ => None,
+                })
+                .collect::<Vec<_>>(),
+            [(0, 2), (1, 2), (2, 2)]
+        );
+        assert_eq!(
+            explicit_progress
+                .iter()
+                .filter_map(|progress| match progress {
+                    Progress::Rendering { processed, total } => Some((*processed, *total)),
+                    _ => None,
+                })
+                .collect::<Vec<_>>(),
+            [(0, 2), (1, 2), (2, 2)]
+        );
+        assert_eq!(explicit_progress.last(), Some(&Progress::Publishing));
+        Ok(())
+    }
+
+    #[test]
+    fn cancellation_immediately_after_publication_keeps_saved_file_status() -> io::Result<()> {
+        let temp = tempdir()?;
+        let root = temp.path().canonicalize()?;
+        let output = root.join("result.txt");
+        fs::write(root.join("source.rs"), "fn synthetic_after_publish() {}")?;
+        let mut request = request(root, output.clone());
+        request.copy_to_clipboard = true;
+        let cancel = Cancellation::default();
+        let wall_started = Instant::now();
+
+        let result =
+            generate_with_progress(request, &cancel, |_| {}, None, None, || cancel.cancel())?;
+        assert_eq!(result.counts.files_written, 1);
+        assert_eq!(
+            result.clipboard,
+            SecondaryStatus::Failed("context operation cancelled".into())
+        );
+        assert!(result.elapsed <= wall_started.elapsed());
+        assert!(fs::read_to_string(output)?.contains("synthetic_after_publish"));
+        Ok(())
+    }
+
+    #[test]
+    fn generate_and_copy_rejects_a_replacement_at_the_published_path() -> io::Result<()> {
+        let temp = tempdir()?;
+        let root = temp.path().canonicalize()?;
+        let output = root.join("result.txt");
+        let moved = root.join("published-before-replacement.txt");
+        fs::write(root.join("source.rs"), "fn synthetic_copy() {}")?;
+        let mut request = request(root, output.clone());
+        request.copy_to_clipboard = true;
+
+        let result = generate_with_progress(
+            request,
+            &Cancellation::default(),
+            |_| {},
+            None,
+            None,
+            || {
+                fs::rename(&output, &moved).unwrap();
+                fs::write(&output, "synthetic replacement").unwrap();
+            },
+        )?;
+        assert_eq!(
+            result.counts.files_written, 1,
+            "the committed export remains successful"
+        );
+        assert!(matches!(
+            result.clipboard,
+            SecondaryStatus::Failed(ref error) if error.contains("replaced")
+        ));
+        assert_eq!(fs::read_to_string(&output)?, "synthetic replacement");
+        assert!(fs::read_to_string(moved)?.contains("synthetic_copy"));
         Ok(())
     }
 
