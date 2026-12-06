@@ -351,6 +351,10 @@ impl Destination {
         self.in_root
     }
 
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+
     pub(crate) fn is_chosen(&self, path: &Path) -> bool {
         path == self.path || self.existing_path.as_deref() == Some(path)
     }

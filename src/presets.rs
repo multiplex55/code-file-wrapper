@@ -110,6 +110,10 @@ pub struct PresetCommand {
 /// }
 /// ```
 pub fn get_presets() -> Vec<PresetCommand> {
+    load_presets(true)
+}
+
+pub(crate) fn load_presets(write_defaults: bool) -> Vec<PresetCommand> {
     if Path::new(PRESET_FILE).exists() {
         let data = fs::read_to_string(PRESET_FILE).unwrap_or_default();
         serde_json::from_str(&data).unwrap_or_default()
@@ -140,7 +144,9 @@ any sort of flowcharts, sequence diagrams, or other things that would look reall
         ];
 
         // Save them immediately
-        save_presets(&default_presets);
+        if write_defaults {
+            save_presets(&default_presets);
+        }
         default_presets
     }
 }

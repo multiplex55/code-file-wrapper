@@ -84,6 +84,10 @@ pub fn format_available_filetype_groups(groups: &[FileTypeGroup]) -> String {
 /// - [`save_filetypes`]: Used internally to persist defaults if the file is missing.
 /// - [`FileTypeGroup`]: The core struct representing each group.
 pub fn get_filetypes() -> Vec<FileTypeGroup> {
+    load_filetypes(true)
+}
+
+pub(crate) fn load_filetypes(write_defaults: bool) -> Vec<FileTypeGroup> {
     if Path::new(FILETYPES_FILE).exists() {
         let data = fs::read_to_string(FILETYPES_FILE).unwrap_or_default();
         serde_json::from_str(&data).unwrap_or_default()
@@ -102,7 +106,9 @@ pub fn get_filetypes() -> Vec<FileTypeGroup> {
                 extensions: vec!["lua".into()],
             },
         ];
-        save_filetypes(&default);
+        if write_defaults {
+            save_filetypes(&default);
+        }
         default
     }
 }

@@ -26,7 +26,9 @@ use crate::utils::copy_to_clipboard;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::io::{self, BufWriter, Error, ErrorKind, Read, Write};
-use std::path::{Path, PathBuf};
+#[cfg(test)]
+use std::path::Path;
+use std::path::PathBuf;
 
 /// Request data needed to generate a tagged output file.
 #[derive(Debug, Clone)]
@@ -198,11 +200,34 @@ pub struct GenerationSummary {
 
 /// Generates tagged output for a request without displaying GUI dialogs.
 pub fn generate_tag_output(request: TagGenerationRequest) -> io::Result<GenerationSummary> {
-    let cancel = Cancellation::default();
-    let plan = prepare_plan(&request, &cancel, |_| {})?;
-    let mut result = publish_plan(plan, &cancel, |_| {}, |_| Ok(()))?;
+    generate_with_progress(request, &Cancellation::default(), |_| {}, None, || {})
+}
+
+/// GUI and CLI share the same planner and publication path. A GUI snapshot
+/// additionally binds the catalog's validated directory identity.
+pub(crate) fn generate_with_progress(
+    request: TagGenerationRequest,
+    cancel: &Cancellation,
+    mut progress: impl FnMut(Progress),
+    expected_root: Option<crate::publication::Identity>,
+    copying: impl FnOnce(),
+) -> io::Result<GenerationSummary> {
+    let mut plan = prepare_plan(&request, cancel, &mut progress)?;
+    if expected_root.is_some_and(|id| id != plan.root_chain.leaf()) {
+        return Err(Error::other(
+            "project directory changed; reload it before exporting",
+        ));
+    }
+    if expected_root.is_some() {
+        plan.output_path = plan.destination.path().to_owned();
+    }
+    let mut result = publish_plan(plan, cancel, progress, |_| Ok(()))?;
     if request.copy_to_clipboard {
-        result.clipboard = match copy_to_clipboard(&result.output_path.to_string_lossy()) {
+        copying();
+        result.clipboard = match cancel
+            .check()
+            .and_then(|()| copy_to_clipboard(&result.output_path.to_string_lossy()))
+        {
             Ok(_) => SecondaryStatus::Succeeded,
             Err(err) => SecondaryStatus::Failed(err.to_string()),
         };
