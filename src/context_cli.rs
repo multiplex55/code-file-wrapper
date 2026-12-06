@@ -241,14 +241,13 @@ full detail, standard summary, detect duplicates, ai-text, text report,
 verified overwrite, no post-actions. Inputs: 1 MiB/file, 8 MiB total, 128 files.
 Search accepts at most 64 queries per invocation.
 Repeated queries share the 50,000-candidate, 128 MiB and 2,000-result limits.
-Dry-run plans only (no output or post-actions). Publication currently requires
-explicit --format tagged; ai-text publication awaits strict recognition.
-No fallback is performed.
+Dry-run plans only (no output or post-actions). AI text is the default;
+choose --format tagged for the tagged package format.
 Verified overwrite requires a complete recognized wrapper even outside the
 project (unlike legacy run). Never refuses any existing file. External can
 replace ordinary files only outside the project. No mode bypasses input, alias
-or mutation protection. Tagged publication is limited to 64 MiB so it can be
-verified on repeat runs. --open requires a .txt output.
+or mutation protection. Both formats are limited to 64 MiB for publication
+so they can be verified on repeat runs. --open requires a .txt output.
 Exit 0: complete success/plan; 2: invalid recipe or selection; 1: pre-save
 failure; 3: accepted partial (may be saved); 4: fully saved, post-action failed.
 Partial (3) takes precedence over post-action failure; check published in JSON.
@@ -974,7 +973,10 @@ pub(crate) mod tests {
         let help = Cli::try_parse_from(["wrapper", "context", "--help"]).unwrap_err();
         assert_eq!(help.kind(), clap::error::ErrorKind::DisplayHelp);
         assert!(help.to_string().contains("Dry-run plans only"));
-        assert!(help.to_string().contains("explicit --format tagged"));
+        let help_text = help.to_string();
+        assert!(help_text.contains("AI text is the default"));
+        assert!(help_text.contains("choose --format tagged"));
+        assert!(help_text.contains("Both formats are limited to 64 MiB"));
         assert!(matches!(
             Cli::try_parse_from(["wrapper", "list-templates"])
                 .unwrap()

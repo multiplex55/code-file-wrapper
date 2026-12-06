@@ -93,6 +93,7 @@ impl ExportPlan {
 
 #[derive(Debug, Clone)]
 pub(crate) struct PackageOptions {
+    pub ai_text_plan_complete: Option<bool>,
     pub mode: crate::project_summary::Mode,
     pub facts: Arc<crate::project_summary::CatalogFacts>,
     pub detect_duplicates: bool,
@@ -120,7 +121,7 @@ pub(crate) fn prepare_plan(
     cancel: &Cancellation,
     progress: impl FnMut(Progress),
 ) -> io::Result<ExportPlan> {
-    prepare_plan_with_budget(request, cancel, progress, None, None)
+    prepare_plan_with_budget(request, cancel, progress, None, None, false)
 }
 
 fn prepare_plan_with_budget(
@@ -129,6 +130,7 @@ fn prepare_plan_with_budget(
     mut progress: impl FnMut(Progress),
     preview_budget: Option<PreviewBudget>,
     destination: Option<Destination>,
+    ai_text: bool,
 ) -> io::Result<ExportPlan> {
     cancel.check()?;
     let root = request.root_dir.canonicalize().map_err(|err| {
@@ -150,6 +152,12 @@ fn prepare_plan_with_budget(
     let root_chain = DirectoryChain::capture(&root)?;
     let destination = match destination {
         Some(destination) => destination,
+        None if ai_text => Destination::classify_ai_text(
+            &root_chain,
+            &request.output_path,
+            preview_budget.as_ref().map(|b| (cancel, b)),
+            cancel,
+        )?,
         None => Destination::classify(
             &root_chain,
             &request.output_path,
@@ -396,7 +404,17 @@ fn prepare_bound(
     package: Option<PackageOptions>,
     preview_budget: Option<PreviewBudget>,
 ) -> io::Result<ExportPlan> {
-    let mut plan = prepare_plan_with_budget(request, cancel, progress, preview_budget, None)?;
+    let ai_text = package
+        .as_ref()
+        .and_then(|options| options.ai_text_plan_complete);
+    let mut plan = prepare_plan_with_budget(
+        request,
+        cancel,
+        progress,
+        preview_budget,
+        None,
+        ai_text.is_some(),
+    )?;
     if expected_root.is_some_and(|id| id != plan.root_chain.leaf()) {
         return Err(Error::other(
             "project directory changed; reload it before exporting",
@@ -404,6 +422,12 @@ fn prepare_bound(
     }
     if expected_root.is_some() {
         plan.output_path = plan.destination.path().to_owned();
+    }
+    if let Some(plan_complete) = ai_text {
+        plan.use_ai_text(crate::ai_text::Options {
+            overview: Vec::new(),
+            plan_complete,
+        })?;
     }
     plan.package = package;
     Ok(plan)
@@ -418,7 +442,8 @@ pub(crate) fn prepare_headless_plan(
     rows: crate::catalog::Entries,
     search_revisions: BTreeMap<RelativeKey, Fingerprint>,
 ) -> io::Result<ExportPlan> {
-    let mut plan = prepare_plan_with_budget(request, cancel, |_| {}, None, Some(destination))?;
+    let mut plan =
+        prepare_plan_with_budget(request, cancel, |_| {}, None, Some(destination), false)?;
     if plan.root_chain.leaf() != expected_root {
         return Err(Error::other("project root changed; retry"));
     }
@@ -525,12 +550,6 @@ fn publish_plan_checked(
     accept_render: impl FnOnce(&PackageDetail, &WriteFolderTagsSummary) -> io::Result<()>,
     check_inputs: impl FnOnce() -> io::Result<()>,
 ) -> io::Result<GenerationSummary> {
-    if plan.ai_text.is_some() {
-        return Err(Error::new(
-            ErrorKind::Unsupported,
-            "AI text publication requires strict format recognition",
-        ));
-    }
     cancel.check()?;
     let mut temporary = plan.destination.temporary(cancel)?;
     let (rendered, expected_bytes) = {
@@ -547,12 +566,10 @@ fn publish_plan_checked(
     boundary(Boundary::Finalize)?;
     temporary.file().sync_all()?;
     let finalized = inspect(temporary.file())?;
-    if plan.headless_rows.is_some() {
+    if plan.headless_rows.is_some() || plan.ai_text.is_some() {
         use std::io::Seek;
         if finalized.size > crate::publication::WRAPPER_REPLACEMENT_LIMIT {
-            return Err(Error::other(
-                "tagged output exceeds the 64 MiB replacement limit",
-            ));
+            return Err(Error::other("output exceeds the 64 MiB replacement limit"));
         }
         let mut bytes = Vec::new();
         temporary.file_mut().rewind()?;
@@ -568,11 +585,11 @@ fn publish_plan_checked(
             || fingerprint_checked(bytes.as_slice(), cancel, None)? != expected_bytes
         {
             return Err(Error::other(
-                "temporary export changed during tagged validation",
+                "temporary export changed during format validation",
             ));
         }
         if !crate::file_ops::replaceable_wrapper(&bytes) {
-            return Err(Error::other("tagged output cannot be safely recognized"));
+            return Err(Error::other("output cannot be safely recognized"));
         }
     }
     progress(Progress::Publishing);
@@ -1115,10 +1132,23 @@ fn render_pass<'a>(
                 counts.files_written += 1;
                 continue;
             }
+            let framed = ai_text.is_some()
+                && file.stats.actual.requires_rust()
+                && file.stats.before.bytes != file.stats.after.bytes;
             if budget.is_some() {
-                file.check_preview_size(plan.annotate_original_lines, cancel)?;
+                file.check_preview_size(plan.annotate_original_lines, framed, cancel)?;
             }
-            rendered = file.render(&contents, plan.annotate_original_lines, cancel)?;
+            rendered = if framed {
+                crate::ai_text::render_fragments(
+                    &file,
+                    &contents,
+                    plan.annotate_original_lines,
+                    cancel,
+                )?
+                .into()
+            } else {
+                file.render(&contents, plan.annotate_original_lines, cancel)?
+            };
             if ai_text.is_some() {
                 frame_bytes = crate::ai_text::source_overhead(tag, rendered.len());
             }
@@ -1552,6 +1582,7 @@ mod tests {
         })
         .collect();
         PackageOptions {
+            ai_text_plan_complete: None,
             mode,
             facts: Arc::new(crate::project_summary::CatalogFacts {
                 rows,
@@ -1565,7 +1596,7 @@ mod tests {
     }
 
     #[test]
-    fn ai_text_disabled_summary_crlf_collisions_and_publication_gate() -> io::Result<()> {
+    fn ai_text_disabled_summary_crlf_collisions_and_publication() -> io::Result<()> {
         let dir = tempdir()?;
         let root = dir.path().canonicalize()?;
         let output = root.join("out.txt");
@@ -1614,13 +1645,9 @@ mod tests {
             rendered.detail.after.bytes + rendered.detail.overhead_bytes,
             bytes.len()
         );
-        assert_eq!(
-            publish_plan(plan, &cancel, |_| {}, |_| Ok(()))
-                .unwrap_err()
-                .kind(),
-            ErrorKind::Unsupported
-        );
-        assert!(!output.exists());
+        assert!(crate::file_ops::replaceable_wrapper(&bytes));
+        publish_plan(plan, &cancel, |_| {}, |_| Ok(()))?;
+        assert_eq!(fs::read(output)?, bytes);
         Ok(())
     }
 
@@ -1666,6 +1693,7 @@ mod tests {
         })?;
         let mut bytes = Vec::new();
         render_plan(&plan, &mut bytes, &cancel, |_| {})?;
+        assert!(crate::file_ops::replaceable_wrapper(&bytes));
         assert_eq!(
             String::from_utf8(bytes).map_err(Error::other)?,
             include_str!("../tests/fixtures/ai-context-v2.txt"),

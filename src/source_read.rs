@@ -88,7 +88,7 @@ impl<'a> Guard<'a> {
     }
 
     /// Metadata search reads a two-byte wrapper probe and reads more only for
-    /// potential wrappers. Beyond the full-read bound, only a footer in the
+    /// potential legacy wrappers. Beyond the full-read bound, only a footer in the
     /// last 8 KiB can flag an unknown wrapper. Long trailing instructions can
     /// hide it from this probe; known artifacts are always blocked separately.
     pub fn read(
@@ -144,12 +144,24 @@ impl<'a> Guard<'a> {
         let mut read_bytes = 0;
         let mut truncated = false;
         let mut possible_wrapper = false;
-        if !content && artifacts.is_some() && size >= FOOTER.len() as u64 {
+        let mut enhanced_artifact = false;
+        if artifacts.is_some()
+            && (!content || size > limit as u64)
+            && size >= crate::ai_text::MARKER.len() as u64
+        {
             let mut head = [0; 2];
             file.read_exact(&mut head)?;
             read_bytes += head.len();
-            possible_wrapper =
-                head == *b"* " || (head[0] == b'<' && !matches!(head[1], b'!' | b'?'));
+            if head == *b"[C" {
+                let mut marker = [0; crate::ai_text::MARKER.len()];
+                marker[..2].copy_from_slice(&head);
+                file.read_exact(&mut marker[2..])?;
+                read_bytes += marker.len() - 2;
+                enhanced_artifact = marker == *crate::ai_text::MARKER.as_bytes();
+            }
+            possible_wrapper = !content
+                && size >= FOOTER.len() as u64
+                && (head == *b"* " || (head[0] == b'<' && !matches!(head[1], b'!' | b'?')));
             if possible_wrapper && size > limit as u64 {
                 cancel.check()?;
                 let mut tail = [0; WRAPPER_TAIL_BYTES];
@@ -165,7 +177,7 @@ impl<'a> Guard<'a> {
                 bytes.extend_from_slice(&head);
             }
         }
-        if content || possible_wrapper {
+        if !enhanced_artifact && (content || possible_wrapper) {
             truncated = size > limit as u64;
             if !truncated || artifacts.is_none() {
                 let mut buffer = [0; 16 * 1024];
@@ -214,7 +226,7 @@ impl<'a> Guard<'a> {
             }));
         }
         self.chain.check()?;
-        if artifacts.is_some() && !truncated && verified_wrapper(&bytes) {
+        if enhanced_artifact || (artifacts.is_some() && !truncated && verified_wrapper(&bytes)) {
             return Err(Error::new(ErrorKind::PermissionDenied, "wrapper artifact").into());
         }
         if !content {

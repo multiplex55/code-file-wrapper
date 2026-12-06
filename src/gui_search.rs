@@ -1127,7 +1127,7 @@ impl SearchPanel {
                     format_bytes(search::RETRY_LIMIT as u64)
                 ));
                 if matches!(self.mode, Mode::Filename | Mode::Path) {
-                    ui.weak("For unknown files above the read bound, filename/path search probes only the last 8 KiB for a wrapper footer. Long trailing instructions can hide it; known artifacts remain excluded.");
+                    ui.weak("Above the read bound, filename/path search checks the AI text header and the last 8 KiB for a legacy wrapper footer. Long trailing instructions can hide a legacy footer; known artifacts remain excluded.");
                 }
                 ui.horizontal_wrapped(|ui| {
                     ui.add(egui::TextEdit::singleline(&mut self.retry_path).hint_text("src/large.txt"));

@@ -392,7 +392,7 @@ pub(crate) struct Destination {
     existing_path: Option<PathBuf>,
     in_root: bool,
     verified: bool,
-    headless: bool,
+    check_actual_path: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -447,7 +447,16 @@ impl Destination {
         requested: &Path,
         preview: Option<(&Cancellation, &PreviewBudget)>,
     ) -> io::Result<Self> {
-        Self::classify_inner(root, requested, preview, None)
+        Self::classify_inner(root, requested, preview, None, None)
+    }
+
+    pub(crate) fn classify_ai_text(
+        root: &DirectoryChain,
+        requested: &Path,
+        preview: Option<(&Cancellation, &PreviewBudget)>,
+        cancel: &Cancellation,
+    ) -> io::Result<Self> {
+        Self::classify_inner(root, requested, preview, None, Some(cancel))
     }
 
     pub(crate) fn classify_headless(
@@ -456,7 +465,7 @@ impl Destination {
         policy: Replacement,
         cancel: &Cancellation,
     ) -> io::Result<Self> {
-        Self::classify_inner(root, requested, None, Some((policy, cancel)))
+        Self::classify_inner(root, requested, None, Some((policy, cancel)), None)
     }
 
     fn classify_inner(
@@ -464,6 +473,7 @@ impl Destination {
         requested: &Path,
         preview: Option<(&Cancellation, &PreviewBudget)>,
         headless: Option<(Replacement, &Cancellation)>,
+        ai_text: Option<&Cancellation>,
     ) -> io::Result<Self> {
         // Path::file_name/parent normalize away terminal separators and `/.`.
         // Do not turn a directory-only spelling into permission to replace a file.
@@ -499,7 +509,7 @@ impl Destination {
         let parent = Arc::new(DirectoryChain::capture(&parent_path)?);
         let in_root = parent.0.iter().any(|(_, _, id)| *id == root.leaf());
         let path = parent_path.join(name);
-        if headless.is_some() {
+        if headless.is_some() || ai_text.is_some() {
             check_headless_output_path(&path)?;
         }
         let mut verified = false;
@@ -513,7 +523,7 @@ impl Destination {
                 }
                 let mut file = open_file(&path)?;
                 let stamp = inspect(&file)?;
-                if headless.is_some() {
+                if headless.is_some() || ai_text.is_some() {
                     let actual = headless_output_actual_path(&file, &path)?;
                     check_headless_output_path(&actual)?;
                     actual_path = Some(actual);
@@ -528,17 +538,25 @@ impl Destination {
                 if let Some((_, budget)) = preview {
                     budget.check_file(stamp)?;
                 }
-                let must_verify = in_root || matches!(headless, Some((Replacement::Verified, _)));
+                let must_verify = in_root
+                    || ai_text.is_some()
+                    || matches!(headless, Some((Replacement::Verified, _)));
                 let digest = if must_verify {
                     let mut reader = BufReader::new(&mut file);
                     let mut bytes = Vec::new();
-                    if !matches!(reader.fill_buf()?.first(), Some(b'<' | b'*'))
+                    let first = reader.fill_buf()?.first().copied();
+                    if !matches!(first, Some(b'<' | b'*' | b'['))
                         || {
+                            if first == Some(b'[') && stamp.size > WRAPPER_REPLACEMENT_LIMIT {
+                                return Err(Error::other("existing wrapper candidate exceeds the bounded classification limit"));
+                            }
                             if let Some((cancel, budget)) = preview {
                                 read_chunks(&mut reader, cancel, Some(budget), |chunk| {
                                     bytes.extend_from_slice(chunk)
                                 })?;
-                            } else if let Some((_, cancel)) = headless {
+                            } else if let Some(cancel) =
+                                ai_text.or(headless.map(|(_, cancel)| cancel))
+                            {
                                 if stamp.size > WRAPPER_REPLACEMENT_LIMIT {
                                     return Err(Error::other("existing wrapper candidate exceeds the bounded classification limit"));
                                 }
@@ -548,10 +566,15 @@ impl Destination {
                                     None,
                                     |chunk| bytes.extend_from_slice(chunk),
                                 )?;
+                            } else if first == Some(b'[') {
+                                reader
+                                    .take(WRAPPER_REPLACEMENT_LIMIT + 1)
+                                    .read_to_end(&mut bytes)?;
                             } else {
                                 reader.read_to_end(&mut bytes)?;
                             }
-                            !replaceable_wrapper(&bytes)
+                            (first == Some(b'[') && bytes.len() as u64 > WRAPPER_REPLACEMENT_LIMIT)
+                                || !replaceable_wrapper(&bytes)
                         }
                     {
                         return Err(unsafe_path(if headless.is_some() {
@@ -572,7 +595,7 @@ impl Destination {
                 Some((file, stamp, digest))
             }
         };
-        let existing_path = if headless.is_some() {
+        let existing_path = if headless.is_some() || ai_text.is_some() {
             actual_path
         } else {
             existing.as_ref().map(|_| path.canonicalize()).transpose()?
@@ -585,12 +608,16 @@ impl Destination {
             existing_path,
             in_root,
             verified,
-            headless: headless.is_some(),
+            check_actual_path: headless.is_some() || ai_text.is_some(),
         };
         output.check_with_budget(
             preview
                 .map(|(cancel, budget)| (cancel, Some(budget)))
-                .or_else(|| headless.map(|(_, cancel)| (cancel, None))),
+                .or_else(|| {
+                    ai_text
+                        .or(headless.map(|(_, cancel)| cancel))
+                        .map(|cancel| (cancel, None))
+                }),
         )?;
         Ok(output)
     }
@@ -668,7 +695,7 @@ impl Destination {
             (Some((_, old, digest)), Ok(_)) => {
                 let mut current = open_file(&self.path)?;
                 let valid_path = |file: &File| -> io::Result<bool> {
-                    if !self.headless {
+                    if !self.check_actual_path {
                         return Ok(true);
                     }
                     let path = headless_output_actual_path(file, &self.path)?;

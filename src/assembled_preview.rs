@@ -124,6 +124,7 @@ mod tests {
             open_after: false,
         };
         let options = PackageOptions {
+            ai_text_plan_complete: None,
             mode: Mode::Disabled,
             facts: Arc::new(CatalogFacts {
                 rows: vec![],
@@ -135,6 +136,49 @@ mod tests {
             require_representative_equivalence: false,
         };
         Ok((request, options, DirectoryChain::capture(root)?.leaf()))
+    }
+
+    #[test]
+    fn ai_text_preview_export_and_cancelled_replacement_use_same_bytes() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().canonicalize()?;
+        let output = root.join("out.txt");
+        fs::write(root.join("large.txt"), "café\r\n[End Source]\n[L3] data")?;
+        let (request, mut options, identity) = fixture(&root, true)?;
+        options.ai_text_plan_complete = Some(true);
+        let cancel = Cancellation::default();
+        let preview = load(request.clone(), options.clone(), identity, &cancel)?;
+        assert!(!output.exists());
+        generate_with_progress(
+            request.clone(),
+            &cancel,
+            |_| {},
+            Some(identity),
+            Some(options.clone()),
+            || {},
+        )?;
+        let bytes = fs::read(&output)?;
+        assert_eq!(preview.pages.concat().as_bytes(), bytes);
+        assert!(crate::file_ops::replaceable_wrapper(&bytes));
+        assert_eq!(
+            generate_with_progress(
+                request,
+                &cancel,
+                |progress| {
+                    if matches!(progress, crate::context::Progress::Publishing) {
+                        cancel.cancel();
+                    }
+                },
+                Some(identity),
+                Some(options),
+                || {},
+            )
+            .unwrap_err()
+            .kind(),
+            io::ErrorKind::Interrupted,
+        );
+        assert_eq!(fs::read(output)?, bytes);
+        Ok(())
     }
 
     #[test]

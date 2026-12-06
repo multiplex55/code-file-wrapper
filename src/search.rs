@@ -1315,6 +1315,29 @@ mod tests {
     }
 
     #[test]
+    fn ai_text_prefix_blocks_even_oversized_stale_artifact_candidates() {
+        let dir = tempfile::tempdir().unwrap();
+        let artifact = entry(
+            "export.rs",
+            &format!(
+                "{}{}",
+                crate::ai_text::MARKER,
+                "keyword\n".repeat(FILE_LIMIT / 8)
+            ),
+            dir.path(),
+        );
+        for (mode, query) in [(Mode::Filename, "export"), (Mode::Content, "keyword")] {
+            let request = setup(dir.path(), mode, query, vec![artifact.clone()]);
+            let result = run(request, &Cancellation::default(), |_| {});
+            assert!(result.rows.is_empty());
+            assert_eq!(
+                result.diagnostics[0].detail.as_deref(),
+                Some("wrapper artifact")
+            );
+        }
+    }
+
+    #[test]
     fn oversized_name_probe_requires_footer_evidence_and_blocks_known_artifacts() {
         let dir = tempfile::tempdir().unwrap();
         let padding = "x".repeat(FILE_LIMIT + 32);

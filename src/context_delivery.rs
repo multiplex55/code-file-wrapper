@@ -226,12 +226,6 @@ fn execute(
             result.status = "not_run";
         }
     }
-    if !o.dry_run && o.format != Format::Tagged {
-        return report.fail(
-            2,
-            "ai-text publication is not yet available; use explicit --format tagged (no fallback)",
-        );
-    }
     if o.open
         && !settings
             .output
@@ -399,11 +393,6 @@ fn execute(
     };
     if o.dry_run {
         report.warnings.push("Plan only: selected bodies, representations, duplicates and output bytes are not verified by rendering.".into());
-        if o.format == Format::AiText {
-            report
-                .warnings
-                .push("The requested ai-text format cannot yet be published.".into());
-        }
         if let Err(error) = validate_live()
             .and_then(|()| baseline.publication.check(cancel))
             .and_then(|()| cancel.check())

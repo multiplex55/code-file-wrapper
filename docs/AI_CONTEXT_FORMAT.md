@@ -1,6 +1,6 @@
-# AI Context v2 wire format — M3-B handoff
+# AI Context v2 wire format
 
-The shared renderer can produce this format internally. **Do not enable CLI or GUI publication until M3-B implements and verifies strict recognition.** Tagged output retains its existing grammar and default for legacy callers. The filename need not have an extension; `.txt` is recommended.
+The advanced `context` command defaults to AI text. The GUI offers an opt-in under Output and uses the same renderer for assembled preview and export; project overview files are CLI-only. Tagged output retains its existing grammar and default for the GUI and legacy callers. The filename need not have an extension; `.txt` is recommended.
 
 ## Canonical byte stream
 
@@ -14,6 +14,18 @@ The shared renderer can produce this format internally. **Do not enable CLI or G
 
 Each named block is `[<name>: <N>]\n`, exactly `N` bytes of UTF-8, then `\n[End <name>]\n`. `N` is canonical unsigned decimal with no leading zero except `0`; lengths count **bytes**, not characters or lines. CRLF and embedded marker lines in payloads are data and remain unchanged unless a requested source transform changes the representation.
 
+### Source frames with Rust syntax cuts
+
+When actual detail is Compact, Outline, or Public interface and `omitted_bytes` is nonzero, the source body uses the following records. Public interface retains its fixed introductory note before the first record.
+
+- `[Retained: F L N]\n`, exactly `N` UTF-8 bytes, then `\n[End Retained]\n`. `F` and `L` are first and last original physical line coordinates. The payload is the unchanged original slice, plus an exact `[L<line>] ` prefix on each included physical line (including partial lines) if annotations are enabled. Prefixes and framing are not source bytes.
+- `[Omitted: F L N lf|partial reason]\n` describes a syntax cut with `N` omitted source bytes and the inclusive original coordinates `F L`. Use `lf` when that cut ended with LF, otherwise `partial`, including an unterminated final line. `reason` is the exact renderer reason allowed for that detail mode. No cut payload follows.
+- With excerpts, each selected range is `[Excerpt: F L]\n`, its retained/cut records, then `[End Excerpt]\n`; every nonempty gap outside selected ranges is `[Outside excerpts: F L]\n`. Whole-file selection has no excerpt wrappers or outside-range records.
+
+Within each selected span, the next record starts on the preceding record's last line if it ended midline, or the following line if it ended with LF. A retained payload can contain literal record headers and terminators; only its length establishes its boundary. Delivery totals count retained raw bytes and distinct retained original lines, and sum the cut byte counts; outside-excerpt gaps do not count as cuts. Source bodies without syntax cuts keep their existing framing.
+
+Compact cuts contain only whole blank lines between parsed Rust items. A whole-file Compact view with cuts starts and ends with a retained record, and two Compact cuts cannot be adjacent within a selected span. An excerpt may consist solely of one Compact cut.
+
 Delivery rows are exactly one of:
 
 - Frame: `path`, `requested`, `actual` (exact `Detail::label()` values), `fallback` (null or shared transform reason), `excerpt_ranges` (null for full selection, otherwise ordered inclusive `[first,last]` original coordinates), `source_bytes`, `source_lines`, `omitted_bytes`. Byte/line counts exclude framing and generated annotations. `omitted_bytes` applies only within selected coverage; it does not count content outside excerpts. In-frame omission labels describe transform cuts. Original-line annotations are optional and are not source.
@@ -24,9 +36,9 @@ JSON is compact `serde_json` output with lexicographically ordered object keys. 
 
 ## Recognition and publication requirements
 
-M3-B must consume the full grammar against bounded input before granting replacement authority. Check exact fixed text, canonical numbers/JSON (including no duplicate or unknown fields), UTF-8 boundaries, checked slice arithmetic, section ordering and cardinalities, required end and EOF. Validate native relative path spelling by round-tripping `RelativeKey`; reject traversal, aliases of spelling, duplicate/out-of-order keys and invalid or unsafe components. Match frame keys one-for-one with frame records, aliases to distinct actual frame keys, and all totals/completeness flags to records. Validate representation/range combinations and summary structural/metadata consistency (reuse v1 rules where applicable; summary never overrides Delivery). Never search for an end label inside a payload. Keep existing v1/legacy recognition unchanged.
+Verified replacement consumes the full grammar against bounded input (64 MiB for AI text). The recognizer requires the exact guide, canonical lengths and JSON (no duplicate or unknown fields), UTF-8 boundaries, section ordering and cardinalities, and exact end with EOF. It round-trips native `RelativeKey` spelling, checks ordered unique frame and delivery keys, requires direct aliases to emitted frames and checks delivery totals and completeness. Summary uses the v1 metadata grammar and must agree with Delivery; it never overrides it. Length framing allows payloads to contain marker-like text and does not use a search for the ending label.
 
-Update first-byte, prefix/tail and bounded artifact exclusion paths in catalog, search, guarded source/manifest reads and destination handling. A bounded suspect export probe can exclude but cannot authorize overwrite. Canonical shape recognition is not cryptographic authentication. Keep prior-output preservation, identity, cancellation and replacement bounds. Remove the `publish_plan_checked` gate and headless format gate only with strict recognition integrated; adapt preview and GUI through the same renderer.
+For exclusion only, catalog and guarded reads treat the exact first marker line at byte zero as an artifact signature even if the rest is malformed or too large to inspect. The marker alone never authorizes verified replacement. Canonical shape recognition is not cryptographic authentication, and cannot independently confirm what was in omitted source. Preview uses existing bounded work and retention limits; its retained pages are a prefix of export bytes.
 
 ## Instruction inputs
 

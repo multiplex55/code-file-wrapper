@@ -166,11 +166,14 @@ pub(crate) fn unambiguous_frame(tag: &str, contents: &str) -> bool {
 /// substring. The byte format has no authentication or escaping; ambiguous
 /// framing is deliberately not proof of provenance.
 pub(crate) fn verified_wrapper(bytes: &[u8]) -> bool {
-    classify_wrapper(bytes, false)
+    bytes.starts_with(crate::ai_text::MARKER.as_bytes()) || classify_wrapper(bytes, false)
 }
 
 /// Artifact exclusion is not authority to overwrite a destination.
 pub(crate) fn replaceable_wrapper(bytes: &[u8]) -> bool {
+    if bytes.starts_with(crate::ai_text::MARKER.as_bytes()) {
+        return std::str::from_utf8(bytes).is_ok_and(crate::ai_text::recognizes);
+    }
     classify_wrapper(bytes, true)
 }
 

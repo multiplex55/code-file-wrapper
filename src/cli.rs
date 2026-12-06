@@ -42,7 +42,7 @@ pub enum Command {
     Gui,
     /// Generate output from command-line arguments.
     Run(RunArgs),
-    /// Validate an advanced context recipe (export is not yet available).
+    /// Plan or export a context package using an advanced recipe.
     Context(Box<crate::context_cli::ContextArgs>),
     /// List built-in rich instruction template IDs and names.
     ListTemplates,

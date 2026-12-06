@@ -183,6 +183,7 @@ fn prepare(
 
     let mode = summary_mode(settings.options.summary);
     let package = PackageOptions {
+        ai_text_plan_complete: None,
         mode,
         facts: Arc::new(CatalogFacts {
             rows: if matches!(mode, SummaryMode::Standard | SummaryMode::Detailed) {

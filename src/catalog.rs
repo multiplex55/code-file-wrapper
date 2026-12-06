@@ -530,7 +530,7 @@ impl Scan<'_> {
         parent: &DirectoryChain,
         size: u64,
     ) -> io::Result<WrapperProbe> {
-        if size < FOOTER.len() as u64 || (size > WRAPPER_LIMIT && !self.request.policy.headless) {
+        if size < crate::ai_text::MARKER.len() as u64 {
             parent.check()?;
             return Ok(WrapperProbe::Ordinary);
         }
@@ -545,6 +545,18 @@ impl Scan<'_> {
             check()?;
             let mut head = [0; 2];
             file.read_exact(&mut head)?;
+            if head == *b"[C" {
+                let mut marker = [0; crate::ai_text::MARKER.len()];
+                marker[..2].copy_from_slice(&head);
+                file.read_exact(&mut marker[2..])?;
+                if marker == *crate::ai_text::MARKER.as_bytes() {
+                    return Ok(WrapperProbe::Artifact);
+                }
+            }
+            if size < FOOTER.len() as u64 || (size > WRAPPER_LIMIT && !self.request.policy.headless)
+            {
+                return Ok(WrapperProbe::Ordinary);
+            }
             if !(head[0] == b'<' && head[1] != b'!' && head[1] != b'?') && head != *b"* " {
                 return Ok(WrapperProbe::Ordinary);
             }

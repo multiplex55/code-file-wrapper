@@ -452,6 +452,12 @@ impl ContextApp {
             self.model.destination_edited(&self.output());
         }
         let output = self.output();
+        if ui
+            .checkbox(&mut self.model.ai_text, "AI text v2 package")
+            .changed()
+        {
+            self.model.changed();
+        }
         let instructions_valid =
             self.final_instructions.is_custom() || self.composed_instructions.issues.is_empty();
         let mut action = None;

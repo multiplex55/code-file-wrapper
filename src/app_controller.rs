@@ -108,6 +108,7 @@ pub(crate) struct Controller {
     directory_detail: BTreeMap<RelativeKey, Detail>,
     pub annotate_original_lines: bool,
     pub summary_mode: crate::project_summary::Mode,
+    pub ai_text: bool,
     pub detect_duplicates: bool,
     pub omit_duplicates: bool,
     representatives: BTreeSet<RelativeKey>,
@@ -170,6 +171,7 @@ impl Controller {
             directory_detail: BTreeMap::new(),
             annotate_original_lines: false,
             summary_mode: Default::default(),
+            ai_text: false,
             detect_duplicates: true,
             omit_duplicates: false,
             representatives: BTreeSet::new(),
@@ -1260,6 +1262,7 @@ impl Controller {
 
     fn package_options(&self) -> crate::generation::PackageOptions {
         crate::generation::PackageOptions {
+            ai_text_plan_complete: self.ai_text.then_some(self.complete),
             mode: self.summary_mode,
             facts: Arc::new(crate::project_summary::CatalogFacts {
                 rows: if matches!(
@@ -1857,6 +1860,29 @@ mod tests {
         f.settle();
         assert_eq!(f.app.export_status, "Export cancelled.");
         assert!(!f.output.exists());
+    }
+
+    #[test]
+    fn ai_text_opt_in_only_changes_package_draft_and_uses_shared_preview() {
+        let mut f = Fixture::new();
+        f.load();
+        assert!(!f.app.ai_text);
+        f.app.start_package_preview(f.output.clone(), String::new());
+        f.settle();
+        assert!(f.app.preview_is_current());
+        f.app.ai_text = true;
+        f.app.changed();
+        assert!(!f.app.preview_is_current());
+        f.app
+            .start_package_preview(f.output.clone(), "exact task".to_owned());
+        f.settle();
+        assert!(f.app.preview_is_current());
+        let text = f.app.package_preview.as_ref().unwrap().2.pages.concat();
+        assert!(text.starts_with(crate::ai_text::GUIDE));
+        f.app
+            .generate(f.output.clone(), "exact task".to_owned(), false);
+        f.settle();
+        assert_eq!(fs::read(&f.output).unwrap(), text.as_bytes());
     }
 
     #[test]

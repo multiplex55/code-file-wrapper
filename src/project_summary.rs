@@ -45,7 +45,7 @@ pub(crate) struct CatalogFacts {
 
 pub(crate) const START: &str = "[Code File Wrapper Package Metadata v1]\n";
 pub(crate) const END: &str = "[End Code File Wrapper Package Metadata]\n\n";
-const ROW_SEPARATOR: &str = " — ";
+pub(crate) const ROW_SEPARATOR: &str = " — ";
 
 use crate::detection::{LanguageKind as L, ProjectKind as P};
 const LANGS: &[&str] = &[
@@ -81,6 +81,10 @@ const PROJECTS: &[&str] = &[
 
 pub(crate) fn path(key: &RelativeKey) -> String {
     format!("{:?}", key.as_path())
+}
+
+pub(crate) fn row_indent(key: &RelativeKey) -> String {
+    "  ".repeat(key.as_path().components().count().min(32))
 }
 
 /// Overwrite authorization checks the versioned grammar, not merely a
@@ -176,17 +180,7 @@ pub(crate) fn valid_records(body: &str, emitted: &BTreeSet<RelativeKey>) -> bool
                     alias_rows.insert(key);
                 }
                 if let Some((_, reason)) = status.split_once("; fallback: ") {
-                    if !matches!(reason,
-                        "No syntax adapter for this file; only Rust (.rs) supports this mode"
-                        | "Rust syntax byte limit exceeded; text fallback"
-                        | "Rust parse failed; text fallback"
-                        | "Rust syntax complexity limit exceeded; text fallback"
-                        | "Rust contains syntax not supported by this transformation"
-                        | "An omitted implementation contains comments, literals or macro syntax"
-                        | "Omitted Rust syntax may contain a macro; expansion is not analyzed"
-                        | "Rust macro visibility cannot be determined syntactically"
-                        | "Rust has an unknown or non-inert attribute; cannot safely omit possible attribute macro input"
-                    ) {
+                    if !valid_fallback(reason) {
                         return false;
                     }
                 }
@@ -269,6 +263,20 @@ pub(crate) fn valid_records(body: &str, emitted: &BTreeSet<RelativeKey>) -> bool
     }
     tree_aliases.is_none_or(|rows| rows == aliases)
         && expected_aliases.map_or(!aliases.is_empty(), |count| count == aliases.len())
+}
+
+pub(crate) fn valid_fallback(reason: &str) -> bool {
+    matches!(reason,
+        "No syntax adapter for this file; only Rust (.rs) supports this mode"
+        | "Rust syntax byte limit exceeded; text fallback"
+        | "Rust parse failed; text fallback"
+        | "Rust syntax complexity limit exceeded; text fallback"
+        | "Rust contains syntax not supported by this transformation"
+        | "An omitted implementation contains comments, literals or macro syntax"
+        | "Omitted Rust syntax may contain a macro; expansion is not analyzed"
+        | "Rust macro visibility cannot be determined syntactically"
+        | "Rust has an unknown or non-inert attribute; cannot safely omit possible attribute macro input"
+    )
 }
 
 fn labels(line: Option<&str>, prefix: &str, allowed: &[&str]) -> bool {
@@ -426,7 +434,7 @@ pub(crate) fn write(
             for row in rows {
                 cancel.check()?;
                 let key = &row.key;
-                let indent = "  ".repeat(key.as_path().components().count().min(32));
+                let indent = row_indent(key);
                 let status = if let Some(stats) = detail.files.get(key) {
                     let coverage = match entries[key].coverage {
                         Coverage::Full => "whole-file selection",

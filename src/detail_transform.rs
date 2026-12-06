@@ -31,6 +31,17 @@ pub(crate) enum Fragment {
         lines: OriginalLines,
     },
     Label(String),
+    Coverage {
+        lines: OriginalLines,
+        selected: bool,
+        legacy: String,
+    },
+    Cut {
+        bytes: Range<usize>,
+        lines: OriginalLines,
+        reason: &'static str,
+        legacy: String,
+    },
 }
 
 pub(crate) struct Representation {
@@ -288,6 +299,23 @@ fn nonpublic_reason(vis: &Visibility) -> Option<&'static str> {
     }
 }
 
+pub(crate) fn valid_cut_reason(mode: Detail, reason: &str) -> bool {
+    match mode {
+        Detail::Compact => reason == "blank lines between Rust items",
+        Detail::Outline => reason == "implementation",
+        Detail::PublicInterface => matches!(
+            reason,
+            "implementation"
+                | "trait implementation body"
+                | "implementation with no unrestricted public members"
+                | "nonpublic implementation member"
+                | "restricted visibility"
+                | "nonpublic declaration"
+        ),
+        _ => false,
+    }
+}
+
 fn has_protected_text(source: &str) -> bool {
     source.contains("//") || source.contains("/*") || source.contains(['"', '\'', '!'])
 }
@@ -382,20 +410,28 @@ pub(crate) fn represent(
         },
     };
     let fragments = &mut result.fragments;
-    let label = |message: &str| Fragment::Label(format!("[{tag}: {message}]"));
+    let label = |message: &str| format!("[{tag}: {message}]");
+    let coverage_marker = |first, last, selected| {
+        let kind = if selected { "original" } else { "omitted" };
+        Fragment::Coverage {
+            lines: source_span::range(first, last),
+            selected,
+            legacy: label(&format!("{kind} lines {first}-{last}")),
+        }
+    };
     if let Some(reason) = fallback {
-        fragments.push(label(&format!(
+        fragments.push(Fragment::Label(label(&format!(
             "requested {}; using Full source: {reason}",
             requested.label()
-        )));
+        ))));
     } else if actual == Detail::PublicInterface {
-        fragments.push(label(PUBLIC_NOTE));
+        fragments.push(Fragment::Label(label(PUBLIC_NOTE)));
     }
     if actual == Detail::PathOnly {
-        fragments.push(label(&format!(
+        fragments.push(Fragment::Label(label(&format!(
             "Path only; contents not included ({} bytes, {line_count} physical lines in file)",
             text.len()
-        )));
+        ))));
     }
     if !index_lines {
         result.stats.before = SourceSize {
@@ -431,12 +467,9 @@ pub(crate) fn represent(
         result.stats.before.lines += last - first + 1;
         if excerpts.is_some() {
             if first_uncovered < first {
-                fragments.push(label(&format!(
-                    "omitted lines {first_uncovered}-{}",
-                    first - 1
-                )));
+                fragments.push(coverage_marker(first_uncovered, first - 1, false));
             }
-            fragments.push(label(&format!("original lines {first}-{last}")));
+            fragments.push(coverage_marker(first, last, true));
         }
         first_uncovered = last + 1;
         if actual == Detail::PathOnly {
@@ -457,12 +490,16 @@ pub(crate) fn represent(
                 line_at,
                 cursor..from,
             );
-            fragments.push(label(&format!(
-                "omitted {} (original lines {}-{})",
-                cut.reason,
-                line_at(from),
-                line_at(to - 1)
-            )));
+            let (first, last) = (line_at(from), line_at(to - 1));
+            fragments.push(Fragment::Cut {
+                bytes: from..to,
+                lines: source_span::range(first, last),
+                reason: cut.reason,
+                legacy: label(&format!(
+                    "omitted {} (original lines {first}-{last})",
+                    cut.reason
+                )),
+            });
             cursor = to;
             if cut.bytes.end > end {
                 break;
@@ -478,10 +515,7 @@ pub(crate) fn represent(
         );
     }
     if excerpts.is_some() && first_uncovered <= starts.len() {
-        fragments.push(label(&format!(
-            "omitted lines {first_uncovered}-{}",
-            starts.len()
-        )));
+        fragments.push(coverage_marker(first_uncovered, starts.len(), false));
     }
     Ok(result)
 }
@@ -511,6 +545,7 @@ impl Representation {
     pub(crate) fn check_preview_size(
         &self,
         annotate: bool,
+        framed: bool,
         cancel: &Cancellation,
     ) -> io::Result<()> {
         let mut upper = 0usize;
@@ -521,9 +556,13 @@ impl Representation {
                     .len()
                     .saturating_add((lines.last.get() - lines.first.get() + 1).saturating_mul(24)),
                 Fragment::Source { bytes, .. } => bytes.len(),
-                Fragment::Label(text) => text.len() + 2,
+                Fragment::Label(text)
+                | Fragment::Coverage { legacy: text, .. }
+                | Fragment::Cut { legacy: text, .. } => text.len() + 2,
             };
-            upper = upper.saturating_add(bytes);
+            upper = upper
+                .saturating_add(bytes)
+                .saturating_add(if framed { 160 } else { 0 });
             if upper > 16 * 1024 * 1024 {
                 return Err(crate::publication::PreviewBudget::limit(
                     "a rendered representation exceeds the 16 MiB preview work limit",
@@ -539,7 +578,6 @@ impl Representation {
         annotate: bool,
         cancel: &Cancellation,
     ) -> io::Result<Cow<'a, str>> {
-        use std::fmt::Write as _;
         cancel.check()?;
         if !annotate {
             match self.fragments.as_slice() {
@@ -553,15 +591,18 @@ impl Representation {
             cancel.check()?;
             match fragment {
                 Fragment::Source { bytes, lines } if annotate => {
-                    for (i, raw) in text[bytes.clone()].split_inclusive('\n').enumerate() {
-                        if i % 256 == 0 {
-                            cancel.check()?;
-                        }
-                        write!(out, "[L{}] {raw}", lines.first.get() + i).unwrap();
-                    }
+                    append_retained(
+                        &mut out,
+                        &text[bytes.clone()],
+                        lines.first.get(),
+                        true,
+                        cancel,
+                    )?;
                 }
                 Fragment::Source { bytes, .. } => out.push_str(&text[bytes.clone()]),
-                Fragment::Label(label) => {
+                Fragment::Label(label)
+                | Fragment::Coverage { legacy: label, .. }
+                | Fragment::Cut { legacy: label, .. } => {
                     if !out.is_empty() && !out.ends_with('\n') {
                         out.push('\n');
                     }
@@ -572,6 +613,27 @@ impl Representation {
         }
         Ok(Cow::Owned(out))
     }
+}
+
+pub(crate) fn append_retained(
+    out: &mut String,
+    text: &str,
+    first: usize,
+    annotate: bool,
+    cancel: &Cancellation,
+) -> io::Result<()> {
+    use std::fmt::Write as _;
+    if !annotate {
+        out.push_str(text);
+        return Ok(());
+    }
+    for (i, raw) in text.split_inclusive('\n').enumerate() {
+        if i % 256 == 0 {
+            cancel.check()?;
+        }
+        write!(out, "[L{}] {raw}", first + i).unwrap();
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -609,7 +671,7 @@ mod tests {
             .iter()
             .filter_map(|part| match part {
                 Fragment::Source { bytes, lines } => Some((bytes.clone(), *lines)),
-                Fragment::Label(_) => None,
+                _ => None,
             })
             .collect();
         assert_eq!(
@@ -766,9 +828,13 @@ mod tests {
                     bytes: 0..start,
                     lines: source_span::range(1, 2)
                 },
-                Fragment::Label(
-                    "[lib.rs: omitted trait implementation body (original lines 2-3)]".into()
-                ),
+                Fragment::Cut {
+                    bytes: start..end,
+                    lines: source_span::range(2, 3),
+                    reason: "trait implementation body",
+                    legacy: "[lib.rs: omitted trait implementation body (original lines 2-3)]"
+                        .into(),
+                },
                 Fragment::Source {
                     bytes: end..text.len(),
                     lines: source_span::range(4, 4)
