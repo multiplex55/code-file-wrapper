@@ -56,7 +56,7 @@ fn bounded(value: f32, fallback: f32, min: f32, max: f32) -> f32 {
     }
 }
 
-pub(crate) fn location() -> Option<PathBuf> {
+fn user_config_directory() -> Option<PathBuf> {
     #[cfg(windows)]
     let base = env::var_os("LOCALAPPDATA").map(PathBuf::from);
     #[cfg(not(windows))]
@@ -64,11 +64,17 @@ pub(crate) fn location() -> Option<PathBuf> {
         .map(PathBuf::from)
         .filter(|p| p.is_absolute())
         .or_else(|| env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")));
-    Some(
-        base.filter(|p| p.is_absolute())?
-            .join("code-file-wrapper")
-            .join("gui-v1.json"),
-    )
+    Some(base.filter(|p| p.is_absolute())?.join("code-file-wrapper"))
+}
+
+pub(crate) fn location() -> Option<PathBuf> {
+    Some(user_config_directory()?.join("gui-v1.json"))
+}
+
+/// Rich task templates deliberately use a separate versioned file so their
+/// evolution cannot change the existing GUI preferences or legacy CLI stores.
+pub(crate) fn rich_templates_location() -> Option<PathBuf> {
+    Some(user_config_directory()?.join("rich-templates-v1.json"))
 }
 
 pub(crate) fn same_path(a: &Path, b: &Path) -> bool {

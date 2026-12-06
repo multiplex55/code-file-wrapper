@@ -550,7 +550,7 @@ mod tests {
             );
         }
         let output = f.dir.path().join("output.txt");
-        f.app.generate(output.clone(), String::new(), vec![], false);
+        f.app.generate(output.clone(), String::new(), false);
         while f.app.export.is_some() {
             f.app.poll(&output);
             if f.app.export.is_some() {

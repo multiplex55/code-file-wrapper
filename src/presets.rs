@@ -71,6 +71,7 @@ pub struct PresetCommand {
 
 pub(crate) struct PresetLoad {
     pub presets: Vec<PresetCommand>,
+    pub can_edit: bool,
     pub can_save: bool,
     pub issue: Option<String>,
 }
@@ -125,8 +126,7 @@ pub fn get_presets() -> Vec<PresetCommand> {
 
 pub(crate) fn load_presets(write_defaults: bool) -> Vec<PresetCommand> {
     if Path::new(PRESET_FILE).exists() {
-        let data = fs::read_to_string(PRESET_FILE).unwrap_or_default();
-        serde_json::from_str(&data).unwrap_or_default()
+        load_presets_from_path(Path::new(PRESET_FILE))
     } else {
         let default_presets = vec![
             PresetCommand {
@@ -161,25 +161,99 @@ any sort of flowcharts, sequence diagrams, or other things that would look reall
     }
 }
 
+fn load_presets_from_path(path: &Path) -> Vec<PresetCommand> {
+    let data = fs::read_to_string(path).unwrap_or_default();
+    serde_json::from_str(&data).unwrap_or_default()
+}
+
 pub(crate) fn load_presets_for_gui() -> PresetLoad {
     load_presets_for_gui_at(Path::new(PRESET_FILE))
 }
 
 fn load_presets_for_gui_at(path: &Path) -> PresetLoad {
+    let linked = match path_has_link_component(path) {
+        Ok(linked) => linked,
+        Err(error) => {
+            return PresetLoad {
+                presets: Vec::new(),
+                can_edit: false,
+                can_save: false,
+                issue: Some(format!(
+                    "Could not inspect {}: {error}. Legacy presets are read-only until the store can be checked.",
+                    path.display()
+                )),
+            };
+        }
+    };
+    if linked {
+        match fs::metadata(path) {
+            Ok(metadata) if !metadata.is_file() => {
+                return PresetLoad {
+                    presets: Vec::new(),
+                    can_edit: false,
+                    can_save: false,
+                    issue: Some(format!(
+                        "{} traverses a symbolic link or reparse point whose target is not a regular file. GUI preset mutations are disabled.",
+                        path.display()
+                    )),
+                };
+            }
+            Ok(_) => {}
+            Err(error) => {
+                return PresetLoad {
+                    presets: Vec::new(),
+                    can_edit: false,
+                    can_save: false,
+                    issue: Some(format!(
+                        "{} traverses a symbolic link or reparse point and could not be read: {error}. GUI preset mutations are disabled.",
+                        path.display()
+                    )),
+                };
+            }
+        }
+    } else if let Ok(metadata) = fs::symlink_metadata(path) {
+        if !metadata.is_file() {
+            return PresetLoad {
+                presets: Vec::new(),
+                can_edit: false,
+                can_save: false,
+                issue: Some(format!(
+                    "Could not load {}: the preset store must be a regular file; the original entry is preserved.",
+                    path.display()
+                )),
+            };
+        }
+    }
+
     match fs::read_to_string(path) {
         Ok(data) => match serde_json::from_str(&data) {
+            Ok(presets) if linked => PresetLoad {
+                presets,
+                can_edit: false,
+                can_save: false,
+                issue: Some(read_only_link_reason(path)),
+            },
             Ok(presets) => PresetLoad {
                 presets,
+                can_edit: true,
                 can_save: true,
                 issue: None,
             },
             Err(error) => PresetLoad {
                 presets: Vec::new(),
+                can_edit: false,
                 can_save: false,
-                issue: Some(format!(
-                    "Could not load {}: {error}. The original file is preserved; repair it before saving.",
-                    path.display()
-                )),
+                issue: Some(if linked {
+                    format!(
+                        "{} Could not parse linked preset data: {error}. The original target is preserved.",
+                        read_only_link_reason(path)
+                    )
+                } else {
+                    format!(
+                        "Could not load {}: {error}. The original file is preserved; repair it before saving.",
+                        path.display()
+                    )
+                }),
             },
         },
         Err(error) if error.kind() == ErrorKind::NotFound => PresetLoad {
@@ -190,18 +264,61 @@ fn load_presets_for_gui_at(path: &Path) -> PresetLoad {
             } else {
                 Vec::new()
             },
-            can_save: true,
-            issue: None,
+            can_edit: !linked,
+            can_save: !linked,
+            issue: linked.then(|| {
+                format!(
+                    "{} No preset file exists at the linked location.",
+                    read_only_link_reason(path)
+                )
+            }),
         },
         Err(error) => PresetLoad {
             presets: Vec::new(),
+            can_edit: false,
             can_save: false,
-            issue: Some(format!(
-                "Could not load {}: {error}. The original file is preserved; repair it before saving.",
-                path.display()
-            )),
+            issue: Some(if linked {
+                format!(
+                    "{} Could not read linked preset data: {error}. The original target is preserved.",
+                    read_only_link_reason(path)
+                )
+            } else {
+                format!(
+                    "Could not load {}: {error}. The original file is preserved; repair it before saving.",
+                    path.display()
+                )
+            }),
         },
     }
+}
+
+fn read_only_link_reason(path: &Path) -> String {
+    format!(
+        "Legacy presets at {} are reached through a symbolic link or Windows reparse point and are read-only in the GUI. They remain selectable; GUI store mutations are disabled and CLI linked reads are unchanged.",
+        path.display()
+    )
+}
+
+fn path_has_link_component(path: &Path) -> io::Result<bool> {
+    let absolute = if path.is_absolute() {
+        path.to_owned()
+    } else {
+        std::env::current_dir()?.join(path)
+    };
+    let mut ancestors: Vec<_> = absolute.ancestors().collect();
+    ancestors.reverse();
+    for ancestor in ancestors {
+        if ancestor.as_os_str().is_empty() {
+            continue;
+        }
+        match fs::symlink_metadata(ancestor) {
+            Ok(metadata) if crate::file_ops::is_link(&metadata) => return Ok(true),
+            Ok(_) => {}
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(false)
 }
 
 /// Saves a list of preset commands to `presets.json` in the current working directory.
@@ -257,6 +374,12 @@ fn save_presets_at(path: &Path, presets: &[PresetCommand]) -> io::Result<()> {
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
+    if path_has_link_component(path)? {
+        return Err(Error::new(
+            ErrorKind::InvalidInput,
+            "configuration path must not traverse a symbolic link or reparse point",
+        ));
+    }
     match fs::symlink_metadata(path) {
         Ok(metadata) if crate::file_ops::is_link(&metadata) || !metadata.is_file() => {
             return Err(Error::new(
@@ -278,23 +401,25 @@ fn save_presets_at(path: &Path, presets: &[PresetCommand]) -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{load_presets_for_gui_at, save_presets_at, PresetCommand};
+    use super::{load_presets_for_gui_at, load_presets_from_path, save_presets_at, PresetCommand};
     use std::{fs, io};
 
     #[test]
     fn invalid_preset_store_is_not_overwritten_and_failed_save_preserves_target() -> io::Result<()>
     {
         let temp = tempfile::tempdir()?;
-        let path = temp.path().join("presets.json");
+        let root = temp.path().canonicalize()?;
+        let path = root.join("presets.json");
         let invalid = b"invalid preset data";
         fs::write(&path, invalid)?;
 
         let loaded = load_presets_for_gui_at(&path);
+        assert!(!loaded.can_edit);
         assert!(!loaded.can_save);
         assert!(loaded.issue.is_some());
         assert_eq!(fs::read(&path)?, invalid);
 
-        let target_directory = temp.path().join("target-directory");
+        let target_directory = root.join("target-directory");
         fs::create_dir(&target_directory)?;
         fs::write(target_directory.join("sentinel"), "untouched")?;
         assert!(save_presets_at(&target_directory, &loaded.presets).is_err());
@@ -309,8 +434,10 @@ mod tests {
     #[test]
     fn missing_preset_store_is_saveable_and_roundtrips_literal_text() -> io::Result<()> {
         let temp = tempfile::tempdir()?;
-        let path = temp.path().join("presets.json");
+        let root = temp.path().canonicalize()?;
+        let path = root.join("presets.json");
         let loaded = load_presets_for_gui_at(&path);
+        assert!(loaded.can_edit);
         assert!(loaded.can_save);
         save_presets_at(&path, &loaded.presets)?;
 
@@ -320,9 +447,165 @@ mod tests {
         }];
         save_presets_at(&path, &literal)?;
         let reloaded = load_presets_for_gui_at(&path);
+        assert!(reloaded.can_edit);
         assert!(reloaded.can_save);
         assert_eq!(reloaded.presets.len(), 1);
         assert_eq!(reloaded.presets[0].text, "{{KEEP_LITERAL}} and 'text'");
+        Ok(())
+    }
+
+    #[test]
+    fn deliberate_legacy_edits_roundtrip_duplicate_names_and_keep_cli_schema() -> io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        let path = root.join("presets.json");
+        let original = vec![
+            PresetCommand {
+                name: "Duplicate".into(),
+                text: "{{PROJECT_NAME}} remains literal".into(),
+            },
+            PresetCommand {
+                name: "Duplicate".into(),
+                text: "second arbitrary body".into(),
+            },
+        ];
+        save_presets_at(&path, &original)?;
+
+        let mut edited = load_presets_for_gui_at(&path).presets;
+        edited[0].name = "Renamed".into();
+        edited.remove(1);
+        save_presets_at(&path, &edited)?;
+
+        let reloaded = load_presets_for_gui_at(&path);
+        assert!(reloaded.can_edit);
+        assert!(reloaded.can_save);
+        assert_eq!(reloaded.presets.len(), 1);
+        assert_eq!(reloaded.presets[0].name, "Renamed");
+        assert_eq!(reloaded.presets[0].text, "{{PROJECT_NAME}} remains literal");
+        let json: serde_json::Value = serde_json::from_slice(&fs::read(&path)?)?;
+        let entry = json.as_array().unwrap()[0].as_object().unwrap();
+        assert_eq!(entry.len(), 2);
+        assert_eq!(
+            entry.get("name").and_then(|value| value.as_str()),
+            Some("Renamed")
+        );
+        assert_eq!(
+            entry.get("text").and_then(|value| value.as_str()),
+            Some("{{PROJECT_NAME}} remains literal")
+        );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn linked_legacy_file_is_selectable_but_read_only_and_untouched() -> io::Result<()> {
+        use std::os::unix::fs::symlink;
+
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        let target = root.join("shared-presets.json");
+        let link = root.join("presets.json");
+        let original = vec![PresetCommand {
+            name: "Linked template".into(),
+            text: "linked literal body".into(),
+        }];
+        save_presets_at(&target, &original)?;
+        symlink(&target, &link)?;
+        let target_bytes = fs::read(&target)?;
+
+        let loaded = load_presets_for_gui_at(&link);
+        assert!(!loaded.can_edit);
+        assert!(!loaded.can_save);
+        assert!(loaded
+            .issue
+            .as_deref()
+            .is_some_and(|reason| reason.contains("read-only")));
+        assert_eq!(loaded.presets.len(), 1);
+        assert_eq!(loaded.presets[0].name, "Linked template");
+        assert_eq!(loaded.presets[0].text, "linked literal body");
+        assert_eq!(load_presets_from_path(&link)[0].text, "linked literal body");
+
+        // Read-only legacy entries remain usable in an ordered composition.
+        let legacy = crate::instruction_templates::LegacyTemplateSet::from_presets(loaded.presets);
+        let selected = [crate::instruction_templates::TemplateSelection {
+            id: crate::instruction_templates::TemplateId::Legacy(legacy.entries()[0].id),
+            expand_legacy: false,
+        }];
+        let composed = crate::instruction_templates::compose_templates(
+            &legacy.definitions(),
+            &selected,
+            &crate::instruction_templates::TemplateVariables::default(),
+        );
+        assert_eq!(composed.text, "linked literal body");
+
+        assert!(save_presets_at(&link, &original).is_err());
+        assert_eq!(fs::read(&target)?, target_bytes);
+        assert!(fs::symlink_metadata(&link)?.file_type().is_symlink());
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn linked_legacy_junction_is_selectable_but_read_only_and_untouched() -> io::Result<()> {
+        use std::process::Command;
+
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().to_owned();
+        let target_dir = root.join("preset-target");
+        fs::create_dir(&target_dir)?;
+        let target = target_dir.join("presets.json");
+        let original = vec![PresetCommand {
+            name: "Junction template".into(),
+            text: "junction literal body".into(),
+        }];
+        save_presets_at(&target, &original)?;
+
+        let junction = root.join("linked");
+        let result = Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&junction)
+            .arg(&target_dir)
+            .output()?;
+        assert!(result.status.success(), "{result:?}");
+        let linked_path = junction.join("presets.json");
+        let target_bytes = fs::read(&target)?;
+
+        let loaded = load_presets_for_gui_at(&linked_path);
+        assert!(!loaded.can_edit);
+        assert!(!loaded.can_save);
+        assert!(
+            loaded
+                .issue
+                .as_deref()
+                .is_some_and(|reason| reason.contains("read-only")),
+            "{:?}; junction metadata: {:?}; link detected: {:?}",
+            loaded.issue,
+            fs::symlink_metadata(&junction)?,
+            super::path_has_link_component(&linked_path)
+        );
+        assert_eq!(loaded.presets.len(), 1);
+        assert_eq!(loaded.presets[0].name, "Junction template");
+        assert_eq!(loaded.presets[0].text, "junction literal body");
+        assert_eq!(
+            load_presets_from_path(&linked_path)[0].text,
+            "junction literal body"
+        );
+
+        let legacy = crate::instruction_templates::LegacyTemplateSet::from_presets(loaded.presets);
+        let selected = [crate::instruction_templates::TemplateSelection {
+            id: crate::instruction_templates::TemplateId::Legacy(legacy.entries()[0].id),
+            expand_legacy: false,
+        }];
+        let composed = crate::instruction_templates::compose_templates(
+            &legacy.definitions(),
+            &selected,
+            &crate::instruction_templates::TemplateVariables::default(),
+        );
+        assert_eq!(composed.text, "junction literal body");
+
+        assert!(save_presets_at(&linked_path, &original).is_err());
+        assert_eq!(fs::read(&target)?, target_bytes);
+        assert!(crate::file_ops::is_link(&fs::symlink_metadata(&junction)?));
         Ok(())
     }
 }

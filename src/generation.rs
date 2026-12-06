@@ -41,6 +41,9 @@ pub struct TagGenerationRequest {
     pub output_path: PathBuf,
     pub additional_commands: String,
     pub preset_texts: Vec<String>,
+    /// Final GUI-owned instruction composition, used verbatim when present.
+    /// Legacy CLI callers leave this unset and retain preset/manual ordering.
+    pub composed_instructions: Option<String>,
     pub copy_to_clipboard: bool,
     pub open_after: bool,
 }
@@ -62,6 +65,7 @@ pub(crate) struct ExportPlan {
     destination: Destination,
     output_path: PathBuf,
     instructions: String,
+    include_instructions: bool,
     package: Option<PackageOptions>,
     preview_budget: Option<PreviewBudget>,
 }
@@ -225,6 +229,16 @@ fn prepare_plan_with_budget(
         }
     };
     cancel.check()?;
+    let instructions = request.composed_instructions.clone().unwrap_or_else(|| {
+        combine_additional_commands(
+            request.preset_texts.iter().map(String::as_str),
+            &request.additional_commands,
+        )
+    });
+    let include_instructions = request
+        .composed_instructions
+        .as_ref()
+        .map_or_else(|| !instructions.trim().is_empty(), |text| !text.is_empty());
     Ok(ExportPlan {
         root,
         root_chain,
@@ -233,10 +247,8 @@ fn prepare_plan_with_budget(
         annotate_original_lines,
         destination,
         output_path: request.output_path.clone(),
-        instructions: combine_additional_commands(
-            request.preset_texts.iter().map(String::as_str),
-            &request.additional_commands,
-        ),
+        instructions,
+        include_instructions,
         package: None,
         preview_budget,
     })
@@ -301,12 +313,17 @@ pub(crate) fn prepare_preview_plan(
             "selection or catalog exceeds the preview work limit",
         ));
     }
-    let instruction_bytes = request
-        .preset_texts
-        .iter()
-        .fold(request.additional_commands.len(), |n, text| {
-            n.saturating_add(text.len()).saturating_add(2)
-        });
+    let instruction_bytes = request.composed_instructions.as_ref().map_or_else(
+        || {
+            request
+                .preset_texts
+                .iter()
+                .fold(request.additional_commands.len(), |n, text| {
+                    n.saturating_add(text.len()).saturating_add(2)
+                })
+        },
+        String::len,
+    );
     if instruction_bytes > 8 * 1024 * 1024 {
         return Err(PreviewBudget::limit(
             "instructions exceed the 8 MiB preview work limit",
@@ -891,7 +908,7 @@ fn render_pass<'a>(
     }
     output.write_all(FOOTER.as_bytes())?;
     detail.overhead_bytes += FOOTER.len();
-    if !plan.instructions.trim().is_empty() {
+    if plan.include_instructions {
         writeln!(output, "\n[Additional Commands]\n{}\n", plan.instructions)?;
         detail.overhead_bytes += "\n[Additional Commands]\n\n\n".len() + plan.instructions.len();
     }
@@ -980,6 +997,7 @@ mod tests {
             output_path,
             additional_commands: String::new(),
             preset_texts: Vec::new(),
+            composed_instructions: None,
             copy_to_clipboard: false,
             open_after: false,
         }

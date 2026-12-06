@@ -14,6 +14,7 @@ mod file_ops;
 mod filetypes;
 mod generation;
 mod gui;
+mod instruction_templates;
 mod preferences;
 mod presets;
 mod preview_job;

@@ -7,8 +7,14 @@ use crate::{
     context::{Cancellation, Detail, Progress, RelativeKey, SecondaryStatus},
     detection::DetectionReport,
     filetypes::{load_filetypes_for_gui, save_filetypes, FileTypeGroup},
+    instruction_templates::{
+        add_selection, compose_templates, expand_template, load_rich_templates, move_selection,
+        remove_selection, save_rich_templates, template_matches_search, ComposedInstructions,
+        FinalInstructionState, LegacyTemplateSet, RichTemplateStore, TemplateDefinition,
+        TemplateId, TemplateKind, TemplateSelection, TemplateVariables,
+    },
     preferences::{same_path, Preferences},
-    presets::{load_presets_for_gui, save_presets, PresetCommand},
+    presets::{load_presets_for_gui, save_presets},
     preview_job::{HighlightKind, PreviewLoadStatus, PreviewState},
     publication::{inspect, DirectoryChain},
     tree::{FileTree, SelectionCounts, TriState, VisibleRow, ROW_HEIGHT},
@@ -33,13 +39,20 @@ pub(crate) struct ContextApp {
     path: String,
     submitted_text: Option<String>,
     destination: String,
-    commands: String,
-    presets: Vec<PresetCommand>,
-    preset: Option<usize>,
+    legacy_templates: LegacyTemplateSet,
+    rich_templates: RichTemplateStore,
+    selected_templates: Vec<TemplateSelection>,
+    template_variables: TemplateVariables,
+    composed_instructions: ComposedInstructions,
+    final_instructions: FinalInstructionState,
+    add_template_choice: Option<TemplateId>,
+    template_search: String,
+    template_preview: Option<TemplateId>,
+    template_action_status: Option<String>,
     groups: Vec<GroupEditor>,
     next_group_id: u64,
     group: Option<GroupId>,
-    manage_presets: bool,
+    manage_templates: bool,
     manage_groups: bool,
     compact_tab: CompactTab,
     center_tab: CenterTab,
@@ -48,8 +61,11 @@ pub(crate) struct ContextApp {
     duplicate_group: usize,
     group_can_save: bool,
     group_save_status: Option<String>,
-    preset_can_save: bool,
-    preset_save_status: Option<String>,
+    legacy_presets_can_edit: bool,
+    legacy_presets_can_save: bool,
+    legacy_presets_save_status: Option<String>,
+    rich_templates_can_save: bool,
+    rich_templates_save_status: Option<String>,
     search: SearchPanel,
     context_feedback: Option<String>,
     context_action_revision: u64,
@@ -150,6 +166,7 @@ impl ContextApp {
             .map(|(i, group)| GroupEditor::new(GroupId(i as u64 + 1), group))
             .collect::<Vec<_>>();
         let preset_load = load_presets_for_gui();
+        let rich_template_load = load_rich_templates();
         let next_group_id = groups.len() as u64 + 1;
         Ok(Self {
             model: Controller::new(cwd, prefs, Arc::new(move || model_ctx.request_repaint()))?,
@@ -160,13 +177,20 @@ impl ContextApp {
             path: String::new(),
             submitted_text: None,
             destination: "tags_output.txt".into(),
-            commands: String::new(),
-            presets: preset_load.presets,
-            preset: None,
+            legacy_templates: LegacyTemplateSet::from_presets(preset_load.presets),
+            rich_templates: rich_template_load.store,
+            selected_templates: Vec::new(),
+            template_variables: TemplateVariables::default(),
+            composed_instructions: ComposedInstructions::default(),
+            final_instructions: FinalInstructionState::default(),
+            add_template_choice: None,
+            template_search: String::new(),
+            template_preview: None,
+            template_action_status: None,
             groups,
             next_group_id,
             group: None,
-            manage_presets: false,
+            manage_templates: false,
             manage_groups: false,
             compact_tab: CompactTab::Files,
             center_tab: CenterTab::Preview,
@@ -175,8 +199,11 @@ impl ContextApp {
             duplicate_group: 0,
             group_can_save: group_load.can_save,
             group_save_status: group_load.issue,
-            preset_can_save: preset_load.can_save,
-            preset_save_status: preset_load.issue,
+            legacy_presets_can_edit: preset_load.can_edit,
+            legacy_presets_can_save: preset_load.can_save,
+            legacy_presets_save_status: preset_load.issue,
+            rich_templates_can_save: rich_template_load.can_save,
+            rich_templates_save_status: rich_template_load.issue,
             search: SearchPanel::new(Arc::new(move || search_ctx.request_repaint())),
             context_feedback: None,
             context_action_revision: 0,
@@ -188,6 +215,50 @@ impl ContextApp {
 
     fn output(&self) -> PathBuf {
         PathBuf::from(self.destination.trim())
+    }
+
+    fn template_definitions(&self) -> Vec<TemplateDefinition> {
+        self.legacy_templates
+            .definitions()
+            .into_iter()
+            .chain(self.rich_templates.definitions())
+            .collect()
+    }
+
+    fn current_template_variables(&self) -> TemplateVariables {
+        let mut variables = self.template_variables.clone();
+        variables.project_name = self
+            .model
+            .root
+            .as_ref()
+            .and_then(|root| root.path.file_name())
+            .map(|name| name.to_string_lossy().into_owned())
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(|| "Unknown project".into());
+        let languages: Vec<_> = self
+            .model
+            .detection
+            .languages
+            .iter()
+            .map(|language| language.label())
+            .collect();
+        variables.primary_language = match languages.as_slice() {
+            [] => "Unknown".into(),
+            [language] => (*language).to_owned(),
+            _ => format!("Mixed — {}", languages.join(" + ")),
+        };
+        variables.selected_file_count = self.model.selection_count();
+        variables
+    }
+
+    fn sync_instruction_composition(&mut self) {
+        let available = self.template_definitions();
+        let variables = self.current_template_variables();
+        let composed = compose_templates(&available, &self.selected_templates, &variables);
+        if self.final_instructions.sync_from_templates(&composed) {
+            self.model.changed();
+        }
+        self.composed_instructions = composed;
     }
 
     fn load(&mut self, path: PathBuf) {
@@ -376,9 +447,11 @@ impl ContextApp {
             self.model.destination_edited(&self.output());
         }
         let output = self.output();
+        let instructions_valid =
+            self.final_instructions.is_custom() || self.composed_instructions.issues.is_empty();
         let mut action = None;
         ui.horizontal_wrapped(|ui| {
-            let ready = self.model.can_export(&output);
+            let ready = self.model.can_export(&output) && instructions_valid;
             if ui
                 .add_enabled(ready, egui::Button::new("Generate"))
                 .clicked()
@@ -395,14 +468,10 @@ impl ContextApp {
                 .add_enabled(ready, egui::Button::new("Preview package"))
                 .clicked()
             {
-                let presets = self
-                    .preset
-                    .and_then(|i| self.presets.get(i))
-                    .map(|p| p.text.clone())
-                    .into_iter()
-                    .collect();
-                self.model
-                    .start_package_preview(output.clone(), self.commands.clone(), presets);
+                self.model.start_package_preview(
+                    output.clone(),
+                    self.final_instructions.text().to_owned(),
+                );
                 self.compact_tab = CompactTab::Package;
                 self.center_tab = CenterTab::Package;
                 self.package_page = 0;
@@ -438,15 +507,18 @@ impl ContextApp {
                 }
             }
         });
+        if !instructions_valid {
+            ui.colored_label(
+                ui.visuals().error_fg_color,
+                "Resolve template variables, or edit the final block in Custom mode, before previewing or generating.",
+            );
+            for issue in &self.composed_instructions.issues {
+                ui.colored_label(ui.visuals().error_fg_color, issue.to_string());
+            }
+        }
         if let Some(copy) = action {
-            let presets = self
-                .preset
-                .and_then(|i| self.presets.get(i))
-                .map(|p| p.text.clone())
-                .into_iter()
-                .collect();
             self.model
-                .generate(output, self.commands.clone(), presets, copy);
+                .generate(output, self.final_instructions.text().to_owned(), copy);
         }
         if self.model.closing {
             ui.label("Closing after export cleanup…");
@@ -625,43 +697,232 @@ impl ContextApp {
         ui.separator();
         egui::CollapsingHeader::new("AI instructions")
             .default_open(true)
-            .show(ui, |ui| {
-                let before = self.preset;
-                egui::ComboBox::from_label("Preset")
-                    .selected_text(
-                        self.preset
-                            .and_then(|i| self.presets.get(i))
-                            .map_or("None", |p| p.name.as_str()),
-                    )
-                    .show_ui(ui, |ui| {
-                        ui.selectable_value(&mut self.preset, None, "None");
-                        for (i, preset) in self.presets.iter().enumerate() {
-                            ui.selectable_value(&mut self.preset, Some(i), &preset.name);
-                        }
-                    });
-                if before != self.preset {
-                    self.model.changed();
-                }
-                if ui.small_button("Manage presets…").clicked() {
-                    self.manage_presets = true;
-                }
-                if let Some(preset) = self.preset.and_then(|i| self.presets.get(i)) {
-                    ui.collapsing("Preset text", |ui| {
-                        ui.label(&preset.text);
-                    });
-                }
-                ui.label("Additional instructions");
-                if ui
-                    .add(
-                        egui::TextEdit::multiline(&mut self.commands)
-                            .desired_width(f32::INFINITY)
-                            .desired_rows(6),
-                    )
-                    .changed()
-                {
-                    self.model.changed();
+            .show(ui, |ui| self.ai_instructions(ui));
+    }
+
+    fn ai_instructions(&mut self, ui: &mut egui::Ui) {
+        ui.label(
+            "Add legacy presets and rich templates in an explicit order. Templates never change file selection.",
+        );
+        if !self.legacy_presets_can_edit {
+            if let Some(reason) = &self.legacy_presets_save_status {
+                let color = if reason.starts_with("Could not") {
+                    ui.visuals().error_fg_color
+                } else {
+                    ui.visuals().warn_fg_color
+                };
+                ui.colored_label(color, reason);
+            }
+        }
+        let available = self.template_definitions();
+        let mut choice = self.add_template_choice.clone();
+        egui::ComboBox::from_id_salt("add-instruction-template")
+            .selected_text(
+                choice
+                    .as_ref()
+                    .and_then(|id| available.iter().find(|template| &template.id == id))
+                    .map_or("Choose a template…".to_owned(), template_label),
+            )
+            .show_ui(ui, |ui| {
+                for template in &available {
+                    if !self
+                        .selected_templates
+                        .iter()
+                        .any(|selected| selected.id == template.id)
+                    {
+                        ui.selectable_value(
+                            &mut choice,
+                            Some(template.id.clone()),
+                            template_label(template),
+                        );
+                    }
                 }
             });
+        self.add_template_choice = choice;
+        if ui
+            .add_enabled(
+                self.add_template_choice.is_some(),
+                egui::Button::new("Add template to composition"),
+            )
+            .clicked()
+        {
+            if let Some(id) = self.add_template_choice.take() {
+                add_selection(&mut self.selected_templates, id);
+            }
+        }
+        if self.selected_templates.is_empty() {
+            ui.label("No reusable templates selected.");
+        } else {
+            ui.label("Composition order");
+            let labels: std::collections::HashMap<_, _> = available
+                .iter()
+                .map(|template| (template.id.clone(), template_label(template)))
+                .collect();
+            let mut remove = None;
+            let mut reorder = None;
+            for index in 0..self.selected_templates.len() {
+                let id = self.selected_templates[index].id.clone();
+                let label = labels
+                    .get(&id)
+                    .cloned()
+                    .unwrap_or_else(|| format!("Missing template {id:?}"));
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(format!("{}. {label}", index + 1));
+                    if matches!(&id, TemplateId::Legacy(_)) {
+                        ui.checkbox(
+                            &mut self.selected_templates[index].expand_legacy,
+                            "Expand variables (legacy text is literal by default)",
+                        );
+                    } else {
+                        ui.label("Rich placeholders expand as plain text.");
+                    }
+                    if ui
+                        .add_enabled(index > 0, egui::Button::new("↑"))
+                        .on_hover_text("Move this template earlier")
+                        .clicked()
+                    {
+                        reorder = Some((index, index - 1));
+                    }
+                    if ui
+                        .add_enabled(
+                            index + 1 < self.selected_templates.len(),
+                            egui::Button::new("↓"),
+                        )
+                        .on_hover_text("Move this template later")
+                        .clicked()
+                    {
+                        reorder = Some((index, index + 1));
+                    }
+                    if ui.small_button("Remove").clicked() {
+                        remove = Some(id.clone());
+                    }
+                });
+            }
+            if let Some((from, to)) = reorder {
+                move_selection(&mut self.selected_templates, from, to);
+            }
+            if let Some(id) = remove {
+                remove_selection(&mut self.selected_templates, &id);
+            }
+        }
+
+        if ui.small_button("Manage templates…").clicked() {
+            self.manage_templates = true;
+        }
+        if let Some(status) = &self.template_action_status {
+            if status.starts_with("Could not") {
+                ui.colored_label(ui.visuals().error_fg_color, status);
+            } else {
+                ui.label(status);
+            }
+        }
+
+        ui.separator();
+        let automatic = self.current_template_variables();
+        ui.collapsing("Task fields and template variables", |ui| {
+            ui.label(format!(
+                "Automatic values: project {}, primary language {}, {} selected file entries before duplicate omission. Mixed projects show an explicit Mixed label listing every detected language in stable order.",
+                automatic.project_name,
+                automatic.primary_language,
+                automatic.selected_file_count
+            ));
+            ui.label(
+                "Plain substitutions: {{PROJECT_NAME}}, {{PRIMARY_LANGUAGE}}, {{TASK_DESCRIPTION}}, {{SELECTED_FILE_COUNT}}, {{OUTPUT_REQUIREMENTS}}, {{ACCEPTANCE_CRITERIA}}, {{CODING_CONSTRAINTS}}, {{PROJECT_INSTRUCTIONS}}, and {{ADDITIONAL_INSTRUCTIONS}}.",
+            );
+            ui.label(
+                r"Escape a literal placeholder as `\{{PROJECT_NAME}}`. Unknown or incomplete placeholders are shown below and block template-driven generation. Values are plain text; no code or shell is evaluated.",
+            );
+
+            ui.label("Primary task / TASK_DESCRIPTION");
+            ui.add(
+                egui::TextEdit::multiline(&mut self.template_variables.task_description)
+                    .desired_width(f32::INFINITY)
+                    .desired_rows(2),
+            );
+            ui.label("Coding constraints / CODING_CONSTRAINTS");
+            ui.add(
+                egui::TextEdit::multiline(&mut self.template_variables.coding_constraints)
+                    .desired_width(f32::INFINITY)
+                    .desired_rows(2),
+            );
+            ui.label("Response format / OUTPUT_REQUIREMENTS");
+            ui.add(
+                egui::TextEdit::multiline(&mut self.template_variables.output_requirements)
+                    .desired_width(f32::INFINITY)
+                    .desired_rows(2),
+            );
+            ui.label("Project instructions / PROJECT_INSTRUCTIONS");
+            ui.add(
+                egui::TextEdit::multiline(&mut self.template_variables.project_instructions)
+                    .desired_width(f32::INFINITY)
+                    .desired_rows(2),
+            );
+            ui.label("Acceptance criteria / ACCEPTANCE_CRITERIA");
+            ui.add(
+                egui::TextEdit::multiline(&mut self.template_variables.acceptance_criteria)
+                    .desired_width(f32::INFINITY)
+                    .desired_rows(2),
+            );
+            ui.label("Free-form additional instructions / ADDITIONAL_INSTRUCTIONS");
+            ui.add(
+                egui::TextEdit::multiline(&mut self.template_variables.additional_instructions)
+                    .desired_width(f32::INFINITY)
+                    .desired_rows(3),
+            );
+        });
+
+        if !self.composed_instructions.issues.is_empty() {
+            if self.final_instructions.is_custom() {
+                ui.label(
+                    "The template-derived preview has unresolved entries; the current Custom text remains authoritative.",
+                );
+            } else {
+                ui.colored_label(
+                    ui.visuals().error_fg_color,
+                    "Resolve these issues or edit the final text in Custom mode:",
+                );
+            }
+            for issue in &self.composed_instructions.issues {
+                ui.colored_label(ui.visuals().error_fg_color, issue.to_string());
+            }
+        }
+
+        if self.final_instructions.is_custom() {
+            ui.label("Custom text is authoritative; later template or variable changes will not replace it.");
+        } else {
+            ui.label("Template-driven text follows the selected templates and current variables.");
+        }
+        if ui.button("Rebuild from templates").clicked()
+            && self
+                .final_instructions
+                .rebuild_from_templates(&self.composed_instructions)
+        {
+            self.model.changed();
+        }
+        ui.label("Final combined instructions (editable)");
+        if ui
+            .add(
+                egui::TextEdit::multiline(self.final_instructions.text_mut())
+                    .desired_width(f32::INFINITY)
+                    .desired_rows(8),
+            )
+            .changed()
+        {
+            self.final_instructions.mark_custom();
+            self.model.changed();
+        }
+        if self.final_instructions.is_custom() {
+            ui.collapsing(
+                "Current template-derived preview (not exported in Custom mode)",
+                |ui| {
+                    egui::ScrollArea::vertical()
+                        .max_height(160.0)
+                        .show(ui, |ui| {
+                            ui.label(&self.composed_instructions.text);
+                        });
+                },
+            );
+        }
     }
 
     fn update_group(&mut self) {
@@ -1369,13 +1630,13 @@ impl ContextApp {
         let anchor_response = ui.interact(
             ui.ctx().screen_rect(),
             anchor_id,
-            if self.manage_groups || self.manage_presets {
+            if self.manage_groups || self.manage_templates {
                 egui::Sense::hover()
             } else {
                 egui::Sense::focusable_noninteractive()
             },
         );
-        if self.manage_groups || self.manage_presets {
+        if self.manage_groups || self.manage_templates {
             ui.ctx()
                 .memory_mut(|memory| memory.surrender_focus(anchor_id));
         }
@@ -1844,7 +2105,7 @@ impl ContextApp {
     }
 
     fn tree_keyboard(&mut self, ctx: &egui::Context) {
-        if self.manage_groups || self.manage_presets || self.model.closing {
+        if self.manage_groups || self.manage_templates || self.model.closing {
             return;
         }
         let project_epoch = self.model.project_epoch();
@@ -2084,50 +2345,323 @@ impl ContextApp {
         if group_changed {
             self.update_group();
         }
-        egui::Window::new("Preset Manager")
-            .open(&mut self.manage_presets)
+        self.template_manager(ctx);
+    }
+
+    fn template_manager(&mut self, ctx: &egui::Context) {
+        if !self.manage_templates {
+            return;
+        }
+        let preview_templates = self.template_definitions();
+        let preview_variables = self.current_template_variables();
+        egui::Window::new("AI Template Manager")
+            .open(&mut self.manage_templates)
             .vscroll(true)
             .show(ctx, |ui| {
-                let mut remove = None;
-                for (i, preset) in self.presets.iter_mut().enumerate() {
-                    egui::CollapsingHeader::new(&preset.name)
-                        .id_salt(i)
+                ui.label(
+                    "Legacy presets remain in working-directory presets.json and are still resolved by the CLI. Rich templates are stored separately in the per-user versioned settings directory.",
+                );
+                if let Some(path) = crate::preferences::rich_templates_location() {
+                    ui.label(format!("Rich template store: {}", path.display()));
+                }
+                ui.label("Search names and text; duplicate names remain distinct by stable identity.");
+                ui.text_edit_singleline(&mut self.template_search);
+                ui.separator();
+                if !self.legacy_presets_can_edit {
+                    if let Some(reason) = &self.legacy_presets_save_status {
+                        let color = if reason.starts_with("Could not") {
+                            ui.visuals().error_fg_color
+                        } else {
+                            ui.visuals().warn_fg_color
+                        };
+                        ui.colored_label(color, reason);
+                    }
+                }
+
+                ui.collapsing("Legacy presets (CLI-visible)", |ui| {
+                    let query = self.template_search.clone();
+                    let mut shown = false;
+                    let mut remove = None;
+                    let mut duplicate = None;
+                    let mut preview = None;
+                    for entry in self.legacy_templates.entries_mut() {
+                        let definition = TemplateDefinition {
+                            id: TemplateId::Legacy(entry.id),
+                            name: entry.command.name.clone(),
+                            text: entry.command.text.clone(),
+                            kind: TemplateKind::Legacy,
+                        };
+                        if !template_matches_search(&definition, &query) {
+                            continue;
+                        }
+                        shown = true;
+                        egui::CollapsingHeader::new(format!(
+                            "{} · legacy #{}",
+                            entry.command.name, entry.id
+                        ))
+                        .id_salt(("legacy-template", entry.id))
                         .show(ui, |ui| {
-                            ui.text_edit_singleline(&mut preset.name);
-                            if ui.text_edit_multiline(&mut preset.text).changed()
-                                && self.preset == Some(i)
-                            {
-                                self.model.changed();
-                            }
-                            if ui.button("Delete preset").clicked() {
-                                remove = Some(i);
-                            }
+                            ui.add_enabled_ui(self.legacy_presets_can_edit, |ui| {
+                                ui.label("This entry remains a literal CLI preset unless expansion is explicitly enabled in the composition list.");
+                                ui.label("Name");
+                                ui.text_edit_singleline(&mut entry.command.name);
+                                ui.label("Text");
+                                ui.text_edit_multiline(&mut entry.command.text);
+                            });
+                            ui.horizontal_wrapped(|ui| {
+                                if ui.button("Preview").clicked() {
+                                    preview = Some(TemplateId::Legacy(entry.id));
+                                }
+                                if ui
+                                    .add_enabled(
+                                        self.legacy_presets_can_edit,
+                                        egui::Button::new("Duplicate"),
+                                    )
+                                    .clicked()
+                                {
+                                    duplicate = Some(entry.id);
+                                }
+                                if ui
+                                    .add_enabled(
+                                        self.legacy_presets_can_edit,
+                                        egui::Button::new("Delete"),
+                                    )
+                                    .clicked()
+                                {
+                                    remove = Some(entry.id);
+                                }
+                            });
                         });
-                }
-                if let Some(i) = remove {
-                    self.presets.remove(i);
-                    self.preset = adjusted_index(self.preset, i);
-                    self.model.changed();
-                }
-                if ui.button("Add preset").clicked() {
-                    self.presets.push(PresetCommand {
-                        name: "New preset".into(),
-                        text: String::new(),
-                    });
-                }
-                if self.preset_can_save && ui.button("Save changes").clicked() {
-                    self.preset_save_status = Some(match save_presets(&self.presets) {
-                        Ok(()) => "Presets saved.".into(),
-                        Err(error) => format!("Could not save presets.json: {error}"),
-                    });
-                } else if !self.preset_can_save {
-                    ui.add_enabled(false, egui::Button::new("Save changes"));
-                }
-                if let Some(status) = &self.preset_save_status {
+                    }
+                    if !shown {
+                        ui.label("No legacy presets match this search.");
+                    }
+                    if ui
+                        .add_enabled(
+                            self.legacy_presets_can_edit,
+                            egui::Button::new("Add legacy preset"),
+                        )
+                        .clicked()
+                    {
+                        match self.legacy_templates.add() {
+                            Ok(id) => self.template_action_status =
+                                Some(format!("Added {id:?}; it is not selected automatically.")),
+                            Err(error) => {
+                                self.template_action_status =
+                                    Some(format!("Could not add a legacy preset: {error}"))
+                            }
+                        }
+                    }
+                    if let Some(id) = duplicate {
+                        match self.legacy_templates.duplicate(id) {
+                            Ok(Some(new_id)) => {
+                                self.template_action_status = Some(format!(
+                                    "Duplicated {new_id:?}; it remains unselected until explicitly added."
+                                ));
+                            }
+                            Ok(None) => {
+                                self.template_action_status =
+                                    Some("Could not find the legacy preset to duplicate.".into());
+                            }
+                            Err(error) => {
+                                self.template_action_status =
+                                    Some(format!("Could not duplicate the legacy preset: {error}"));
+                            }
+                        }
+                    }
+                    if let Some(id) = remove {
+                        self.legacy_templates.remove(id);
+                        let removed = TemplateId::Legacy(id);
+                        remove_selection(&mut self.selected_templates, &removed);
+                        if self.template_preview.as_ref() == Some(&removed) {
+                            self.template_preview = None;
+                        }
+                        self.add_template_choice = self
+                            .add_template_choice
+                            .take()
+                            .filter(|choice| choice != &removed);
+                    }
+                    if let Some(id) = preview {
+                        self.template_preview = Some(id);
+                    }
+                    if self.legacy_presets_can_save
+                        && ui.button("Save legacy presets.json").clicked()
+                    {
+                        self.legacy_presets_save_status =
+                            Some(match save_presets(&self.legacy_templates.to_presets()) {
+                                Ok(()) => "Legacy presets saved.".into(),
+                                Err(error) => format!("Could not save presets.json: {error}"),
+                            });
+                    } else if !self.legacy_presets_can_save {
+                        ui.add_enabled(
+                            false,
+                            egui::Button::new("Save legacy presets.json (read-only; see reason above)"),
+                        );
+                    }
+                    if self.legacy_presets_can_edit {
+                        if let Some(status) = &self.legacy_presets_save_status {
+                            if status.starts_with("Could not") {
+                                ui.colored_label(ui.visuals().error_fg_color, status);
+                            } else {
+                                ui.label(status);
+                            }
+                        }
+                    }
+                });
+
+                ui.collapsing("Rich templates (not CLI presets)", |ui| {
+                    let query = self.template_search.clone();
+                    let mut shown = false;
+                    let mut remove = None;
+                    let mut duplicate = None;
+                    let mut preview = None;
+                    for template in self.rich_templates.templates_mut() {
+                        let definition = TemplateDefinition {
+                            id: TemplateId::Rich(template.id.clone()),
+                            name: template.name.clone(),
+                            text: template.text.clone(),
+                            kind: TemplateKind::Rich,
+                        };
+                        if !template_matches_search(&definition, &query) {
+                            continue;
+                        }
+                        shown = true;
+                        let id = template.id.clone();
+                        egui::CollapsingHeader::new(format!("{} · {}", template.name, id))
+                            .id_salt(("rich-template", id.clone()))
+                            .show(ui, |ui| {
+                                ui.label("Name");
+                                ui.text_edit_singleline(&mut template.name);
+                                ui.label("Text (plain placeholders only)");
+                                ui.text_edit_multiline(&mut template.text);
+                                ui.horizontal_wrapped(|ui| {
+                                    if ui.button("Preview expanded text").clicked() {
+                                        preview = Some(TemplateId::Rich(id.clone()));
+                                    }
+                                    if ui.button("Duplicate").clicked() {
+                                        duplicate = Some(id.clone());
+                                    }
+                                    if ui.button("Delete").clicked() {
+                                        remove = Some(id.clone());
+                                    }
+                                });
+                            });
+                    }
+                    if !shown {
+                        ui.label("No rich templates match this search.");
+                    }
+                    if ui.button("Add rich template").clicked() {
+                        match self.rich_templates.add() {
+                            Ok(id) => self.template_action_status =
+                                Some(format!("Added {id:?}; it is not selected automatically.")),
+                            Err(error) => {
+                                self.template_action_status =
+                                    Some(format!("Could not add a rich template: {error}"))
+                            }
+                        }
+                    }
+                    if let Some(id) = duplicate {
+                        match self.rich_templates.duplicate(&id) {
+                            Ok(Some(new_id)) => {
+                                self.template_action_status = Some(format!(
+                                    "Duplicated {new_id:?}; it remains unselected until explicitly added."
+                                ));
+                            }
+                            Ok(None) => {
+                                self.template_action_status =
+                                    Some("Could not find the rich template to duplicate.".into());
+                            }
+                            Err(error) => {
+                                self.template_action_status =
+                                    Some(format!("Could not duplicate the rich template: {error}"));
+                            }
+                        }
+                    }
+                    if let Some(id) = remove {
+                        self.rich_templates.remove(&id);
+                        let removed = TemplateId::Rich(id);
+                        remove_selection(&mut self.selected_templates, &removed);
+                        if self.template_preview.as_ref() == Some(&removed) {
+                            self.template_preview = None;
+                        }
+                        self.add_template_choice = self
+                            .add_template_choice
+                            .take()
+                            .filter(|choice| choice != &removed);
+                    }
+                    if let Some(id) = preview {
+                        self.template_preview = Some(id);
+                    }
+                    if self.rich_templates_can_save
+                        && ui.button("Save rich templates").clicked()
+                    {
+                        self.rich_templates_save_status =
+                            Some(match save_rich_templates(&self.rich_templates) {
+                                Ok(()) => "Rich templates saved.".into(),
+                                Err(error) => format!("Could not save rich templates: {error}"),
+                            });
+                    } else if !self.rich_templates_can_save {
+                        ui.add_enabled(
+                            false,
+                            egui::Button::new("Save rich templates (repair store first)"),
+                        );
+                    }
+                    if let Some(status) = &self.rich_templates_save_status {
+                        if status.starts_with("Could not") {
+                            ui.colored_label(ui.visuals().error_fg_color, status);
+                        } else {
+                            ui.label(status);
+                        }
+                    }
+                });
+
+                if let Some(status) = &self.template_action_status {
                     if status.starts_with("Could not") {
                         ui.colored_label(ui.visuals().error_fg_color, status);
                     } else {
                         ui.label(status);
+                    }
+                }
+                if let Some(id) = self.template_preview.clone() {
+                    if let Some(template) = preview_templates
+                        .iter()
+                        .find(|template| template.id == id)
+                    {
+                        let expand = template.kind == TemplateKind::Rich
+                            || self
+                                .selected_templates
+                                .iter()
+                                .find(|selected| selected.id == template.id)
+                                .is_some_and(|selected| selected.expand_legacy);
+                        let preview = if expand {
+                            expand_template(&template.text, &preview_variables)
+                        } else {
+                            ComposedInstructions {
+                                text: template.text.clone(),
+                                issues: Vec::new(),
+                            }
+                        };
+                        ui.separator();
+                        ui.heading(format!("Preview: {}", template_label(template)));
+                        if template.kind == TemplateKind::Legacy
+                            && !self.selected_templates.iter().any(|selection| {
+                                selection.id == template.id && selection.expand_legacy
+                            })
+                        {
+                            ui.label(
+                                "Shown literally. To expand legacy variables, add this preset to the composition and explicitly enable expansion.",
+                            );
+                        }
+                        for issue in &preview.issues {
+                            ui.colored_label(ui.visuals().error_fg_color, issue.to_string());
+                        }
+                        egui::ScrollArea::vertical()
+                            .max_height(220.0)
+                            .show(ui, |ui| {
+                                ui.label(&preview.text);
+                            });
+                    } else {
+                        ui.label("The previewed template was deleted.");
                     }
                 }
             });
@@ -2181,10 +2715,11 @@ fn remove_group(
     }
 }
 
-fn adjusted_index(selected: Option<usize>, removed: usize) -> Option<usize> {
-    selected.and_then(|index| {
-        (index != removed).then(|| if index > removed { index - 1 } else { index })
-    })
+fn template_label(template: &TemplateDefinition) -> String {
+    match &template.id {
+        TemplateId::Legacy(id) => format!("Legacy preset #{id}: {}", template.name),
+        TemplateId::Rich(id) => format!("Rich template [{id}]: {}", template.name),
+    }
 }
 
 fn tree_row_scope_id(project_epoch: u64, key: &RelativeKey) -> egui::Id {
@@ -2736,6 +3271,7 @@ impl eframe::App for ContextApp {
         }
         self.poll_context_launch();
         self.sync_tree();
+        self.sync_instruction_composition();
         self.search.poll(&self.model, ctx);
         self.sync_preview_target(ctx);
         if self.model.closing && self.model.export.is_none() {
@@ -2745,9 +3281,9 @@ impl eframe::App for ContextApp {
             self.model.prefs.remember_window_size([size.x, size.y]);
         }
         if ctx.input(|input| input.key_pressed(egui::Key::Escape)) {
-            if self.manage_groups || self.manage_presets {
+            if self.manage_groups || self.manage_templates {
                 self.manage_groups = false;
-                self.manage_presets = false;
+                self.manage_templates = false;
                 ctx.input_mut(|input| {
                     input.consume_key(egui::Modifiers::NONE, egui::Key::Escape);
                 });
@@ -2759,7 +3295,7 @@ impl eframe::App for ContextApp {
                 });
             }
         }
-        let modal_open = self.manage_groups || self.manage_presets;
+        let modal_open = self.manage_groups || self.manage_templates;
         let shortcuts = !modal_open && !self.model.closing && !ctx.wants_keyboard_input();
         if shortcuts && self.model.export.is_none() {
             if ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::O)) {
@@ -2955,21 +3491,31 @@ mod tests {
             path: root.display().to_string(),
             submitted_text: None,
             destination: output.display().to_string(),
-            commands: String::new(),
-            presets: Vec::new(),
-            preset: None,
+            legacy_templates: LegacyTemplateSet::default(),
+            rich_templates: RichTemplateStore::default(),
+            selected_templates: Vec::new(),
+            template_variables: TemplateVariables::default(),
+            composed_instructions: ComposedInstructions::default(),
+            final_instructions: FinalInstructionState::default(),
+            add_template_choice: None,
+            template_search: String::new(),
+            template_preview: None,
+            template_action_status: None,
             groups: Vec::new(),
             next_group_id: 1,
             group: None,
-            manage_presets: false,
+            manage_templates: false,
             manage_groups: false,
             compact_tab: CompactTab::Files,
             center_tab: CenterTab::Preview,
             preview: PreviewState::default(),
             group_can_save: true,
             group_save_status: None,
-            preset_can_save: true,
-            preset_save_status: None,
+            legacy_presets_can_edit: true,
+            legacy_presets_can_save: true,
+            legacy_presets_save_status: None,
+            rich_templates_can_save: true,
+            rich_templates_save_status: None,
             search: SearchPanel::new(Arc::new(move || search_ctx.request_repaint())),
             context_feedback: None,
             context_action_revision: 0,
@@ -2988,6 +3534,56 @@ mod tests {
         }
         app.sync_tree();
         (app, fixture, egui_ctx)
+    }
+
+    #[test]
+    fn template_context_uses_selected_entries_without_changing_file_selection() {
+        let (mut app, _fixture, _ctx) = headless_app(2);
+        let before: Vec<_> = app.model.selected_keys().iter().cloned().collect();
+        let rich_id = app.rich_templates.templates()[0].id.clone();
+        assert!(add_selection(
+            &mut app.selected_templates,
+            TemplateId::Rich(rich_id)
+        ));
+
+        app.sync_instruction_composition();
+
+        let after: Vec<_> = app.model.selected_keys().iter().cloned().collect();
+        assert_eq!(after, before);
+        assert_eq!(app.model.selection_count(), 2);
+        assert!(app.final_instructions.text().contains("synthetic project"));
+        assert!(app
+            .final_instructions
+            .text()
+            .contains("2 selected file entries"));
+    }
+
+    #[test]
+    fn primary_language_variable_substitutes_solo_and_explicit_mixed_values() {
+        let (mut app, _fixture, _ctx) = headless_app(1);
+        app.model.detection.languages.clear();
+        app.model.detection.languages.insert(LanguageKind::Rust);
+
+        let template = &app.rich_templates.templates()[0];
+        let single = app.current_template_variables();
+        assert_eq!(single.primary_language, "Rust");
+        let rendered = expand_template(&template.text, &single);
+        assert!(rendered.text.contains("supplied Rust context"));
+        assert!(!rendered.text.contains("{{PRIMARY_LANGUAGE}}"));
+        assert!(rendered.issues.is_empty());
+
+        app.model
+            .detection
+            .languages
+            .insert(LanguageKind::TypeScript);
+        let mixed = app.current_template_variables();
+        assert_eq!(mixed.primary_language, "Mixed — Rust + TypeScript");
+        let rendered = expand_template(&template.text, &mixed);
+        assert!(rendered
+            .text
+            .contains("supplied Mixed — Rust + TypeScript context"));
+        assert!(!rendered.text.contains("{{PRIMARY_LANGUAGE}}"));
+        assert!(rendered.issues.is_empty());
     }
 
     fn run_tree_frame(app: &mut ContextApp, ctx: &egui::Context, events: Vec<egui::Event>) {

@@ -120,6 +120,7 @@ pub fn build_run_request(
             output_path: args.output,
             additional_commands,
             preset_texts,
+            composed_instructions: None,
             copy_to_clipboard: args.copy,
             open_after: args.open,
         },

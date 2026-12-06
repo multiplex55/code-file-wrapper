@@ -119,6 +119,7 @@ mod tests {
             output_path: output.clone(),
             additional_commands: String::new(),
             preset_texts: vec![],
+            composed_instructions: None,
             copy_to_clipboard: false,
             open_after: false,
         };
@@ -163,6 +164,51 @@ mod tests {
             preview.pages.concat().as_bytes(),
             &export[..preview.retained_bytes]
         );
+        Ok(())
+    }
+
+    #[test]
+    fn composed_instruction_override_is_exact_in_preview_and_repeated_export() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let project = dir.path().join("project");
+        fs::create_dir(&project)?;
+        let root = project.canonicalize()?;
+        fs::write(root.join("large.txt"), "source body")?;
+        let output = dir.path().join("out.txt");
+        let (mut request, options, identity) = fixture(&root, false)?;
+        request.output_path = output.clone();
+        let instructions = "  final composition starts and ends with spaces  \nsecond line ";
+        request.composed_instructions = Some(instructions.into());
+
+        let preview = load(
+            request.clone(),
+            options.clone(),
+            identity,
+            &Cancellation::default(),
+        )?;
+        let first_result = generate_with_progress(
+            request.clone(),
+            &Cancellation::default(),
+            |_| {},
+            Some(identity),
+            Some(options.clone()),
+            || {},
+        )?;
+        let first = fs::read(&output)?;
+        assert_eq!(preview.pages.concat().as_bytes(), first.as_slice());
+        let preview_text = preview.pages.concat();
+        assert_eq!(preview_text.matches(instructions).count(), 1);
+        assert_eq!(first_result.detail.package_hash, preview.hash);
+
+        generate_with_progress(
+            request,
+            &Cancellation::default(),
+            |_| {},
+            Some(identity),
+            Some(options),
+            || {},
+        )?;
+        assert_eq!(fs::read(output)?, first);
         Ok(())
     }
 

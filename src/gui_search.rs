@@ -1979,7 +1979,7 @@ mod tests {
         };
         let generate = |f: &mut Fixture| {
             f.controller
-                .generate(f.output.clone(), String::new(), Vec::new(), false);
+                .generate(f.output.clone(), String::new(), false);
             while f.controller.export.is_some() {
                 f.controller.poll(&f.output);
                 if f.controller.export.is_some() {

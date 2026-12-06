@@ -601,6 +601,7 @@ impl Controller {
         self.changed();
     }
 
+    /// Number of explicit selected file entries before duplicate omission.
     pub fn selection_count(&self) -> usize {
         self.selected.len()
     }
@@ -1083,13 +1084,7 @@ impl Controller {
             && !output.as_os_str().is_empty()
     }
 
-    pub fn generate(
-        &mut self,
-        output: PathBuf,
-        commands: String,
-        preset_texts: Vec<String>,
-        copy: bool,
-    ) {
+    pub fn generate(&mut self, output: PathBuf, composed_instructions: String, copy: bool) {
         if !self.can_export(&output) {
             return;
         }
@@ -1107,7 +1102,7 @@ impl Controller {
             return;
         }
         let root = self.root.as_ref().unwrap();
-        let request = self.package_request(output, commands, preset_texts, copy);
+        let request = self.package_request(output, composed_instructions, copy);
         let options = self.package_options();
         self.export_id += 1;
         match ExportJob::start(
@@ -1129,8 +1124,7 @@ impl Controller {
     fn package_request(
         &self,
         output: PathBuf,
-        commands: String,
-        preset_texts: Vec<String>,
+        composed_instructions: String,
         copy: bool,
     ) -> TagGenerationRequest {
         TagGenerationRequest {
@@ -1149,8 +1143,9 @@ impl Controller {
                     .collect(),
             },
             output_path: output,
-            additional_commands: commands,
-            preset_texts,
+            additional_commands: String::new(),
+            preset_texts: Vec::new(),
+            composed_instructions: Some(composed_instructions),
             copy_to_clipboard: copy,
             open_after: false,
         }
@@ -1176,12 +1171,7 @@ impl Controller {
         }
     }
 
-    pub fn start_package_preview(
-        &mut self,
-        output: PathBuf,
-        commands: String,
-        presets: Vec<String>,
-    ) {
+    pub fn start_package_preview(&mut self, output: PathBuf, composed_instructions: String) {
         if !self.can_export(&output) {
             return;
         }
@@ -1199,7 +1189,7 @@ impl Controller {
             return;
         }
         let root = self.root.as_ref().unwrap().identity;
-        let request = self.package_request(output, commands, presets, false);
+        let request = self.package_request(output, composed_instructions, false);
         let options = self.package_options();
         match Job::start(self.wake.clone(), move |cancel| {
             crate::assembled_preview::load(request, options, root, cancel)
@@ -1513,8 +1503,7 @@ mod tests {
         assert!(f.app.selected(&key("main.rs")));
         f.app.generate(
             f.output.clone(),
-            "manual".into(),
-            vec!["one unique preset".into()],
+            "one unique preset\n\nmanual".into(),
             false,
         );
         assert!(f.app.export.is_some());
@@ -1532,8 +1521,7 @@ mod tests {
         assert!(!f.app.selected(&key("sibling.rs")));
         f.app.generate(
             f.output.clone(),
-            "manual".into(),
-            vec!["one unique preset".into()],
+            "one unique preset\n\nmanual".into(),
             false,
         );
         f.settle();
@@ -1542,12 +1530,31 @@ mod tests {
         assert_eq!(second.matches("one unique preset").count(), 1);
         let saved = f.app.saved.as_ref().unwrap().summary.clone();
         fs::remove_file(f.root.join("main.rs")).unwrap();
-        f.app
-            .generate(f.output.clone(), String::new(), vec![], false);
+        f.app.generate(f.output.clone(), String::new(), false);
         f.settle();
         assert!(f.app.export_status.starts_with("Export failed:"));
         assert_eq!(f.app.saved.as_ref().unwrap().summary, saved);
         assert_eq!(fs::read_to_string(&f.output).unwrap(), second);
+    }
+
+    #[test]
+    fn repeated_final_composition_is_embedded_verbatim_once() {
+        let mut f = Fixture::new();
+        f.load();
+        let instructions = "before\n  exact final block  \nwith trailing space \nafter";
+
+        f.app.generate(f.output.clone(), instructions.into(), false);
+        f.settle();
+        let first = fs::read(&f.output).unwrap();
+        let first_text = String::from_utf8(first.clone()).unwrap();
+        assert!(first_text.contains(instructions));
+        assert_eq!(first_text.matches("exact final block").count(), 1);
+
+        f.app.generate(f.output.clone(), instructions.into(), false);
+        f.settle();
+        assert_eq!(fs::read(&f.output).unwrap(), first);
+        let second = fs::read_to_string(&f.output).unwrap();
+        assert_eq!(second.matches("exact final block").count(), 1);
     }
 
     #[test]
@@ -1585,8 +1592,7 @@ mod tests {
         );
         assert!(f.app.saved.is_none());
         f.app.close();
-        f.app
-            .generate(f.output.clone(), String::new(), vec![], false);
+        f.app.generate(f.output.clone(), String::new(), false);
         assert!(f.app.export.is_none());
         assert!(!f.output.exists());
     }
@@ -1653,19 +1659,16 @@ mod tests {
         f.load();
         assert_eq!(f.app.summary_mode, crate::project_summary::Mode::Standard);
         assert!(f.app.detect_duplicates && !f.app.omit_duplicates);
-        f.app
-            .start_package_preview(f.output.clone(), String::new(), vec![]);
+        f.app.start_package_preview(f.output.clone(), String::new());
         f.settle();
         assert!(f.app.preview_is_current());
         assert!(!f.output.exists());
         f.app.changed();
         assert!(!f.app.preview_is_current());
-        f.app
-            .start_package_preview(f.output.clone(), String::new(), vec![]);
+        f.app.start_package_preview(f.output.clone(), String::new());
         f.settle();
         fs::write(f.root.join("main.rs"), "fn main() { /* fresh bytes */ }").unwrap();
-        f.app
-            .generate(f.output.clone(), String::new(), vec![], false);
+        f.app.generate(f.output.clone(), String::new(), false);
         f.settle();
         assert!(fs::read_to_string(&f.output)
             .unwrap()

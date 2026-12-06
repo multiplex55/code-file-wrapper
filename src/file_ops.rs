@@ -304,6 +304,7 @@ fn write_folder_tags(
         output_path: output_path.to_owned(),
         additional_commands: String::new(),
         preset_texts: Vec::new(),
+        composed_instructions: None,
         copy_to_clipboard: false,
         open_after: false,
     };
