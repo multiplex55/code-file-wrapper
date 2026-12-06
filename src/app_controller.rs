@@ -70,16 +70,29 @@ pub(crate) struct Saved {
     pub draft: u64,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum SelectionSource {
+    ManualFile { include: bool },
+    FolderRule { folder: RelativeKey, include: bool },
+    Automatic { recommended: bool },
+    Group { recommended: bool },
+    ExplicitOnly,
+}
+
 pub(crate) struct Controller {
     pub prefs: Preferences,
     pub cwd: PathBuf,
     pub root: Option<ResolvedRoot>,
     pub rows: Vec<Entry>,
     index: BTreeMap<RelativeKey, usize>,
-    choices: BTreeMap<RelativeKey, bool>,
+    file_choices: BTreeMap<RelativeKey, bool>,
+    folder_rules: BTreeMap<RelativeKey, bool>,
     selected: BTreeSet<RelativeKey>,
     inherit: bool,
     extensions: Option<Vec<String>>,
+    catalog_epoch: u64,
+    project_epoch: u64,
+    selection_revision: u64,
     catalog: CatalogJob,
     scan: Option<Scan>,
     revision: Revision,
@@ -114,10 +127,14 @@ impl Controller {
             root: None,
             rows: vec![],
             index: BTreeMap::new(),
-            choices: BTreeMap::new(),
+            file_choices: BTreeMap::new(),
+            folder_rules: BTreeMap::new(),
             selected: BTreeSet::new(),
             inherit: true,
             extensions: None,
+            catalog_epoch: 0,
+            project_epoch: 0,
+            selection_revision: 0,
             catalog: CatalogJob::new(move || notify())?,
             scan: None,
             revision: 0,
@@ -325,15 +342,22 @@ impl Controller {
                     old.identity != root.identity || !same_path(&old.path, &root.path)
                 });
                 if different || only.is_some() {
-                    self.choices.clear();
+                    self.file_choices.clear();
+                    self.folder_rules.clear();
                     self.inherit = only.is_none();
                 }
                 if let Some(keys) = only {
-                    self.choices.extend(keys.into_iter().map(|key| (key, true)));
+                    self.file_choices
+                        .extend(keys.into_iter().map(|key| (key, true)));
+                }
+                self.catalog_epoch = self.catalog_epoch.saturating_add(1);
+                if different {
+                    self.project_epoch = self.project_epoch.saturating_add(1);
                 }
                 self.rows.clear();
                 self.index.clear();
                 self.selected.clear();
+                self.selection_revision = self.selection_revision.saturating_add(1);
                 self.counts = Counts::default();
                 self.detection = DetectionReport::default();
                 self.complete = false;
@@ -401,7 +425,7 @@ impl Controller {
                 }
                 if scan.drop_only && outcome == Outcome::Complete {
                     let missed = self
-                        .choices
+                        .file_choices
                         .iter()
                         .filter(|(key, included)| **included && !self.admitted(key))
                         .count();
@@ -414,10 +438,11 @@ impl Controller {
                 self.scan_status = match outcome {
                     Outcome::Complete => {
                         let absent = self
-                            .choices
+                            .file_choices
                             .keys()
                             .filter(|key| !self.index.contains_key(*key))
                             .count();
+                        self.prune_removed_choices();
                         let last_issue = self.scan_status.strip_prefix("Discovering… last issue: ");
                         format!(
                             "Discovery complete ({} issue(s), {absent} missing choice(s)){}",
@@ -444,30 +469,78 @@ impl Controller {
     }
 
     fn effective(&self, entry: &Entry) -> bool {
-        entry.kind == EntryKind::File
-            && entry.state == EntryState::Admitted
-            && self.choices.get(&entry.key).copied().unwrap_or_else(|| {
-                self.inherit
-                    && match &self.extensions {
-                        None => !entry.detection.recommendations.is_empty(),
-                        Some(extensions) => entry
-                            .key
-                            .as_path()
-                            .extension()
-                            .and_then(|ext| ext.to_str())
-                            .is_some_and(|ext| extensions.iter().any(|pattern| ext == pattern)),
-                    }
-            })
+        if entry.kind != EntryKind::File || entry.state != EntryState::Admitted {
+            return false;
+        }
+        if let Some(include) = self.file_choices.get(&entry.key) {
+            return *include;
+        }
+        if let Some((_, include)) = self.folder_rule_for(&entry.key) {
+            return include;
+        }
+        self.inherit && self.recommended(entry)
     }
 
-    pub fn set_group(&mut self, extensions: Option<Vec<String>>) {
-        self.extensions = extensions;
-        self.selected = self
+    fn recommended(&self, entry: &Entry) -> bool {
+        match &self.extensions {
+            None => !entry.detection.recommendations.is_empty(),
+            Some(extensions) => entry
+                .key
+                .as_path()
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| extensions.iter().any(|pattern| ext == pattern)),
+        }
+    }
+
+    fn folder_rule_for(&self, key: &RelativeKey) -> Option<(RelativeKey, bool)> {
+        let mut parent = key.as_path().parent();
+        while let Some(path) = parent {
+            if path.as_os_str().is_empty() {
+                break;
+            }
+            if let Ok(parent_key) = RelativeKey::new(path) {
+                if let Some(include) = self.folder_rules.get(&parent_key) {
+                    return Some((parent_key, *include));
+                }
+            }
+            parent = path.parent();
+        }
+        None
+    }
+
+    fn recompute_selected(&mut self) -> bool {
+        let next: BTreeSet<_> = self
             .rows
             .iter()
             .filter(|entry| self.effective(entry))
             .map(|entry| entry.key.clone())
             .collect();
+        if next == self.selected {
+            return false;
+        }
+        self.selected = next;
+        self.selection_revision = self.selection_revision.saturating_add(1);
+        true
+    }
+
+    fn prune_removed_choices(&mut self) {
+        let index = &self.index;
+        self.file_choices.retain(|key, _| index.contains_key(key));
+        let index = &self.index;
+        let rows = &self.rows;
+        self.folder_rules.retain(|key, _| {
+            index
+                .get(key)
+                .is_some_and(|index| rows[*index].kind == EntryKind::Directory)
+        });
+        self.recompute_selected();
+    }
+
+    pub fn set_group(&mut self, extensions: Option<Vec<String>>) {
+        self.extensions = extensions;
+        self.inherit = true;
+        self.recompute_selected();
         self.changed();
     }
 
@@ -478,23 +551,120 @@ impl Controller {
         self.selected.contains(key)
     }
 
-    fn admitted(&self, key: &RelativeKey) -> bool {
-        self.index.get(key).is_some_and(|i| {
-            let entry = &self.rows[*i];
+    pub fn selected_keys(&self) -> &BTreeSet<RelativeKey> {
+        &self.selected
+    }
+
+    pub fn catalog_epoch(&self) -> u64 {
+        self.catalog_epoch
+    }
+
+    pub fn project_epoch(&self) -> u64 {
+        self.project_epoch
+    }
+
+    pub fn selection_revision(&self) -> u64 {
+        self.selection_revision
+    }
+
+    pub fn discovery_complete(&self) -> bool {
+        self.complete
+    }
+
+    pub fn has_manual_choices(&self) -> bool {
+        !self.file_choices.is_empty() || !self.folder_rules.is_empty() || !self.inherit
+    }
+
+    pub fn folder_rule(&self, key: &RelativeKey) -> Option<bool> {
+        self.folder_rules.get(key).copied()
+    }
+
+    pub fn selectable_file(&self, key: &RelativeKey) -> bool {
+        self.index.get(key).is_some_and(|index| {
+            let entry = &self.rows[*index];
             entry.kind == EntryKind::File && entry.state == EntryState::Admitted
         })
+    }
+
+    pub fn selectable_folder(&self, key: &RelativeKey) -> bool {
+        self.index.get(key).is_some_and(|index| {
+            let entry = &self.rows[*index];
+            entry.kind == EntryKind::Directory && entry.state == EntryState::Admitted
+        })
+    }
+
+    pub fn selection_source(&self, key: &RelativeKey) -> Option<SelectionSource> {
+        let index = *self.index.get(key)?;
+        let entry = &self.rows[index];
+        if entry.kind != EntryKind::File || entry.state != EntryState::Admitted {
+            return None;
+        }
+        if let Some(include) = self.file_choices.get(key) {
+            return Some(SelectionSource::ManualFile { include: *include });
+        }
+        if let Some((folder, include)) = self.folder_rule_for(key) {
+            return Some(SelectionSource::FolderRule { folder, include });
+        }
+        if !self.inherit {
+            return Some(SelectionSource::ExplicitOnly);
+        }
+        let recommended = self.recommended(entry);
+        Some(if self.extensions.is_some() {
+            SelectionSource::Group { recommended }
+        } else {
+            SelectionSource::Automatic { recommended }
+        })
+    }
+
+    fn admitted(&self, key: &RelativeKey) -> bool {
+        self.selectable_file(key)
     }
 
     pub fn choose(&mut self, key: RelativeKey, selected: bool) {
         if !self.admitted(&key) {
             return;
         }
-        self.choices.insert(key.clone(), selected);
+        self.file_choices.insert(key.clone(), selected);
         if selected {
-            self.selected.insert(key);
+            if self.selected.insert(key) {
+                self.selection_revision = self.selection_revision.saturating_add(1);
+            }
         } else {
-            self.selected.remove(&key);
+            if self.selected.remove(&key) {
+                self.selection_revision = self.selection_revision.saturating_add(1);
+            }
         }
+        self.changed();
+    }
+
+    /// A folder rule affects every current and later eligible descendant,
+    /// independent of view state. It replaces older nested rules and exact
+    /// descendant choices; later per-file choices remain more specific until
+    /// another folder operation or reset.
+    pub fn choose_folder(&mut self, folder: RelativeKey, include: bool) {
+        if !self.selectable_folder(&folder) {
+            return;
+        }
+        self.file_choices
+            .retain(|key, _| !key.as_path().starts_with(folder.as_path()));
+        self.folder_rules
+            .retain(|key, _| !key.as_path().starts_with(folder.as_path()));
+        self.folder_rules.insert(folder, include);
+        self.recompute_selected();
+        self.changed();
+    }
+
+    /// Remove every exact and folder choice, returning to the active Auto or
+    /// manual-group recommendation. A drop-only root also re-enables that
+    /// recommendation when the user explicitly requests a reset.
+    pub fn reset_to_recommended(&mut self) {
+        if !self.has_manual_choices() {
+            return;
+        }
+        self.file_choices.clear();
+        self.folder_rules.clear();
+        self.inherit = true;
+        self.recompute_selected();
         self.changed();
     }
 
@@ -595,7 +765,11 @@ impl Drop for Controller {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{fs, sync::mpsc, time::Duration};
+    use crate::{
+        catalog::{Counts, Diagnostic},
+        detection::{LanguageKind, RecommendationReason, RowDetection},
+    };
+    use std::{fs, path::Path, sync::mpsc, time::Duration};
 
     struct Fixture {
         _dir: tempfile::TempDir,
@@ -663,6 +837,88 @@ mod tests {
 
     fn key(path: &str) -> RelativeKey {
         RelativeKey::new(Path::new(path)).unwrap()
+    }
+
+    fn entry(
+        path: &str,
+        kind: EntryKind,
+        state: EntryState,
+        recommended: bool,
+        bytes: Option<u64>,
+    ) -> Entry {
+        let mut detection = RowDetection::default();
+        if recommended {
+            detection
+                .recommendations
+                .insert(RecommendationReason::Source(LanguageKind::Rust));
+        }
+        Entry {
+            key: key(path),
+            kind,
+            state,
+            reason: if state == EntryState::Admitted {
+                crate::catalog_policy::Reason::Ordinary
+            } else {
+                crate::catalog_policy::Reason::Protected
+            },
+            bytes,
+            modified: None,
+            identity: None,
+            detection,
+        }
+    }
+
+    fn start_synthetic_refresh(app: &mut Controller, output: &Path) -> Revision {
+        let root = app.root.clone().expect("fixture project was loaded");
+        app.revision += 1;
+        let revision = app.revision;
+        app.scan = Some(Scan {
+            revision,
+            requested: None,
+            only: None,
+            drop_only: false,
+            validated: false,
+            cancelled: false,
+            output: output.to_owned(),
+        });
+        app.apply_event(ScanEvent {
+            revision,
+            update: ScanUpdate::Validated(root),
+        });
+        revision
+    }
+
+    fn append_batch(app: &mut Controller, revision: Revision, entries: Vec<Entry>) {
+        let observed = app.rows.len() + entries.len();
+        let admitted_files = app
+            .rows
+            .iter()
+            .chain(entries.iter())
+            .filter(|entry| entry.kind == EntryKind::File && entry.state == EntryState::Admitted)
+            .count();
+        app.apply_event(ScanEvent {
+            revision,
+            update: ScanUpdate::Batch {
+                entries,
+                counts: Counts {
+                    observed,
+                    admitted_files,
+                    ..Counts::default()
+                },
+                diagnostics: Vec::<Diagnostic>::new(),
+            },
+        });
+    }
+
+    fn finish_synthetic_scan(app: &mut Controller, revision: Revision, outcome: Outcome) {
+        app.apply_event(ScanEvent {
+            revision,
+            update: ScanUpdate::Finished {
+                outcome,
+                counts: Counts::default(),
+                detection: DetectionReport::default(),
+            },
+        });
     }
 
     #[test]
@@ -847,5 +1103,225 @@ mod tests {
         assert_eq!(saved.summary.output_path, f.output);
         assert_ne!(saved.draft, f.app.draft);
         assert!(f.app.artifacts.contains(&f.output));
+    }
+
+    #[test]
+    fn per_file_choices_survive_group_changes_until_explicit_recommendation_reset() {
+        let mut f = Fixture::new();
+        fs::write(f.root.join("support.toml"), "synthetic support").unwrap();
+        fs::write(
+            f.root.join("manual.data"),
+            "synthetic extensionless support",
+        )
+        .unwrap();
+        f.load();
+
+        f.app.choose(key("manual.data"), true);
+        f.app.choose(key("main.rs"), false);
+        f.app.set_group(Some(vec!["toml".into()]));
+        assert_eq!(
+            f.app.selected_keys().clone(),
+            [key("manual.data"), key("support.toml")]
+                .into_iter()
+                .collect()
+        );
+        assert_eq!(
+            f.app.selection_source(&key("manual.data")),
+            Some(SelectionSource::ManualFile { include: true })
+        );
+        assert_eq!(
+            f.app.selection_source(&key("main.rs")),
+            Some(SelectionSource::ManualFile { include: false })
+        );
+
+        f.app.set_group(Some(vec!["rs".into()]));
+        assert_eq!(
+            f.app.selected_keys().clone(),
+            [key("manual.data"), key("sibling.rs")]
+                .into_iter()
+                .collect()
+        );
+        f.app.reset_to_recommended();
+        assert!(f.app.file_choices.is_empty());
+        assert!(f.app.folder_rules.is_empty());
+        assert_eq!(
+            f.app.selected_keys().clone(),
+            [key("main.rs"), key("sibling.rs")].into_iter().collect()
+        );
+        assert_eq!(
+            f.app.selection_source(&key("sibling.rs")),
+            Some(SelectionSource::Group { recommended: true })
+        );
+    }
+
+    #[test]
+    fn folder_rules_cover_all_descendants_and_apply_to_later_incomplete_batches() {
+        let mut f = Fixture::new();
+        fs::create_dir(f.root.join("src")).unwrap();
+        fs::write(f.root.join("src/first.rs"), "fn first() {}").unwrap();
+        fs::create_dir(f.root.join("src2")).unwrap();
+        fs::write(f.root.join("src2/outside.data"), "synthetic").unwrap();
+        f.load();
+
+        let revision = start_synthetic_refresh(&mut f.app, &f.output);
+        append_batch(
+            &mut f.app,
+            revision,
+            vec![
+                entry(
+                    "src",
+                    EntryKind::Directory,
+                    EntryState::Admitted,
+                    false,
+                    None,
+                ),
+                entry(
+                    "src/first.rs",
+                    EntryKind::File,
+                    EntryState::Admitted,
+                    true,
+                    Some(1),
+                ),
+                entry(
+                    "src2",
+                    EntryKind::Directory,
+                    EntryState::Admitted,
+                    false,
+                    None,
+                ),
+                entry(
+                    "src2/outside.data",
+                    EntryKind::File,
+                    EntryState::Admitted,
+                    false,
+                    Some(3),
+                ),
+            ],
+        );
+        f.app.choose(key("src/first.rs"), false);
+        f.app.choose_folder(key("src"), true);
+        assert!(f.app.selected(&key("src/first.rs")));
+        assert!(!f.app.selected(&key("src2/outside.data")));
+        assert_eq!(f.app.folder_rule(&key("src")), Some(true));
+        f.app.choose(key("src/first.rs"), false);
+        assert!(!f.app.selected(&key("src/first.rs")));
+
+        append_batch(
+            &mut f.app,
+            revision,
+            vec![
+                entry(
+                    "src/deep",
+                    EntryKind::Directory,
+                    EntryState::Admitted,
+                    false,
+                    None,
+                ),
+                entry(
+                    "src/deep/new-support",
+                    EntryKind::File,
+                    EntryState::Admitted,
+                    false,
+                    Some(7),
+                ),
+            ],
+        );
+        assert!(f.app.selected(&key("src/deep/new-support")));
+        assert!(!f.app.selected(&key("src/first.rs")));
+        assert_eq!(
+            f.app.selection_source(&key("src/deep/new-support")),
+            Some(SelectionSource::FolderRule {
+                folder: key("src"),
+                include: true
+            })
+        );
+        finish_synthetic_scan(&mut f.app, revision, Outcome::Partial);
+        assert!(!f.app.discovery_complete());
+    }
+
+    #[test]
+    fn changing_group_after_drop_enables_recommendations_without_erasing_drop_choice() {
+        let mut f = Fixture::new();
+        f.app.drop_paths(vec![f.root.join("sibling.rs")]);
+        f.settle();
+        assert_eq!(
+            f.app.selected_keys().clone(),
+            [key("sibling.rs")].into_iter().collect()
+        );
+
+        f.app.set_group(Some(vec!["rs".into()]));
+        assert_eq!(
+            f.app.selected_keys().clone(),
+            [key("main.rs"), key("sibling.rs")].into_iter().collect()
+        );
+        f.app.choose(key("main.rs"), false);
+        f.app.set_group(None);
+        assert_eq!(
+            f.app.selected_keys().clone(),
+            [key("sibling.rs")].into_iter().collect()
+        );
+    }
+
+    #[test]
+    fn same_root_refresh_keeps_rules_and_valid_choices_deletion_prunes_stale_keys() {
+        let mut f = Fixture::new();
+        fs::create_dir(f.root.join("src")).unwrap();
+        fs::write(f.root.join("src/a.rs"), "fn a() {}").unwrap();
+        fs::write(f.root.join("src/b.rs"), "fn b() {}").unwrap();
+        fs::write(f.root.join("src/support.data"), "synthetic").unwrap();
+        f.load();
+
+        f.app.choose_folder(key("src"), true);
+        f.app.choose(key("src/b.rs"), false);
+        assert!(f.app.selected(&key("src/support.data")));
+        fs::remove_file(f.root.join("src/support.data")).unwrap();
+        fs::write(f.root.join("src/new.rs"), "fn new_file() {}").unwrap();
+        f.app.refresh(&f.output);
+        f.settle();
+
+        assert!(f.app.selected(&key("src/a.rs")));
+        assert!(f.app.selected(&key("src/new.rs")));
+        assert!(!f.app.selected(&key("src/b.rs")));
+        assert_eq!(f.app.folder_rule(&key("src")), Some(true));
+        assert_eq!(f.app.file_choices.get(&key("src/b.rs")), Some(&false));
+        assert!(!f.app.file_choices.contains_key(&key("src/support.data")));
+        assert!(!f.app.index.contains_key(&key("src/support.data")));
+
+        let second_root = f.app.cwd.join("second synthetic project");
+        fs::create_dir_all(second_root.join("src")).unwrap();
+        fs::write(second_root.join("src/only.rs"), "fn second_root() {}").unwrap();
+        fs::write(second_root.join("src/support.data"), "synthetic").unwrap();
+        f.app.load(second_root.clone(), &f.output);
+        f.settle();
+
+        assert!(f.app.file_choices.is_empty());
+        assert!(f.app.folder_rules.is_empty());
+        assert!(f.app.selected(&key("src/only.rs")));
+        assert!(!f.app.selected(&key("src/support.data")));
+    }
+
+    #[test]
+    fn protected_and_binary_descendants_never_inherit_folder_selection() {
+        let mut f = Fixture::new();
+        fs::create_dir(f.root.join("src")).unwrap();
+        fs::write(f.root.join("src/.env"), "SYNTHETIC_NOT_A_SECRET").unwrap();
+        fs::write(f.root.join("src/tool.exe"), "synthetic binary marker").unwrap();
+        fs::write(f.root.join("src/support.data"), "synthetic support").unwrap();
+        f.load();
+
+        assert!(!f.app.selectable_file(&key("src/.env")));
+        assert!(!f.app.selectable_file(&key("src/tool.exe")));
+        assert!(f.app.selectable_file(&key("src/support.data")));
+        f.app.choose(key("src/.env"), true);
+        f.app.choose(key("src/tool.exe"), true);
+        f.app.choose_folder(key("src"), true);
+
+        assert!(!f.app.selected(&key("src/.env")));
+        assert!(!f.app.selected(&key("src/tool.exe")));
+        assert!(f.app.selected(&key("src/support.data")));
+        assert!(matches!(
+            f.app.selection_source(&key("src/support.data")),
+            Some(SelectionSource::FolderRule { include: true, .. })
+        ));
     }
 }

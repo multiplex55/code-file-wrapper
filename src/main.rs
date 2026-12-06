@@ -15,6 +15,7 @@ mod preferences;
 mod presets;
 mod profiles;
 mod publication;
+mod tree;
 mod utils;
 
 use crate::cli::{build_run_request, Cli, Command};
