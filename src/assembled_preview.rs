@@ -132,6 +132,7 @@ mod tests {
             detect_duplicates: true,
             omit_duplicates: false,
             representatives: Default::default(),
+            require_representative_equivalence: false,
         };
         Ok((request, options, DirectoryChain::capture(root)?.leaf()))
     }

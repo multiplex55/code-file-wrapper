@@ -800,9 +800,11 @@ impl Controller {
             root,
             entries,
             artifacts,
+            artifact_snapshot: None,
             discovery_complete: self.complete,
             candidates_capped,
             retry: retry.is_some(),
+            limits: crate::search::Limits::default(),
             matcher,
         })
     }
@@ -1273,6 +1275,7 @@ impl Controller {
             detect_duplicates: self.detect_duplicates,
             omit_duplicates: self.omit_duplicates,
             representatives: self.representatives.clone(),
+            require_representative_equivalence: false,
         }
     }
 

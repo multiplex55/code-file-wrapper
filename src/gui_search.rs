@@ -1813,6 +1813,7 @@ fn skip_label(reason: search::Skip) -> &'static str {
         search::Skip::RegexLine => "regex line exceeded the 8 KiB work bound",
         search::Skip::Unreadable => "unreadable catalog entry",
         search::Skip::GuardedRead => "guarded source read failed or source changed",
+        search::Skip::SourceChanged => "source changed during search; refresh and rerun",
     }
 }
 

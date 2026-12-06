@@ -7,6 +7,7 @@ use crate::{
     publication::{inspect, DirectoryChain},
 };
 use std::{
+    fmt,
     io::{self, Error, ErrorKind, Read, Seek, SeekFrom},
     path::Path,
 };
@@ -19,6 +20,53 @@ pub(crate) struct Source {
     pub size: u64,
     pub truncated: bool,
     pub read_bytes: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MutationPhase {
+    SinceDiscovery,
+    WhileReading,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SourceMutation {
+    pub key: crate::context::RelativeKey,
+    pub phase: MutationPhase,
+}
+
+impl fmt::Display for SourceMutation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let phase = match self.phase {
+            MutationPhase::SinceDiscovery => "changed since discovery",
+            MutationPhase::WhileReading => "changed while being read",
+        };
+        write!(
+            f,
+            "source {:?} {phase}; refresh and retry",
+            self.key.as_path()
+        )
+    }
+}
+
+#[derive(Debug)]
+pub(crate) enum ReadError {
+    SourceChanged(SourceMutation),
+    Io(io::Error),
+}
+
+impl From<io::Error> for ReadError {
+    fn from(error: io::Error) -> Self {
+        Self::Io(error)
+    }
+}
+
+impl From<ReadError> for io::Error {
+    fn from(error: ReadError) -> Self {
+        match error {
+            ReadError::SourceChanged(mutation) => io::Error::other(mutation.to_string()),
+            ReadError::Io(error) => error,
+        }
+    }
 }
 
 pub(crate) struct Guard<'a> {
@@ -50,24 +98,34 @@ impl<'a> Guard<'a> {
         content: bool,
         artifacts: Option<&Artifacts>,
         cancel: &Cancellation,
-    ) -> io::Result<Source> {
+    ) -> Result<Source, ReadError> {
         cancel.check()?;
         let path = entry.key.as_path();
         if artifacts.is_some()
             && (path.ancestors().any(protected) || path.components().any(is_git_component))
         {
-            return Err(Error::new(ErrorKind::PermissionDenied, "protected source"));
+            return Err(Error::new(ErrorKind::PermissionDenied, "protected source").into());
         }
-        let mut file = self.chain.open_source(self.root, &entry.key)?;
+        let mut file = match self.chain.open_source(self.root, &entry.key) {
+            Ok(file) => file,
+            Err(error) if error.kind() == ErrorKind::NotFound => {
+                return Err(ReadError::SourceChanged(SourceMutation {
+                    key: entry.key.clone(),
+                    phase: MutationPhase::SinceDiscovery,
+                }));
+            }
+            Err(error) => return Err(error.into()),
+        };
         let before = inspect(&file)?;
         if artifacts.is_some_and(|guard| guard.blocks(&self.root.join(path), before.identity)) {
-            return Err(Error::new(ErrorKind::PermissionDenied, "artifact alias"));
+            return Err(Error::new(ErrorKind::PermissionDenied, "artifact alias").into());
         }
         if artifacts.is_some() && before.links != 1 {
             return Err(Error::new(
                 ErrorKind::PermissionDenied,
                 "hard-linked source cannot be verified free of protected or artifact aliases",
-            ));
+            )
+            .into());
         }
         let metadata = file.metadata()?;
         let size = metadata.len();
@@ -77,9 +135,10 @@ impl<'a> Guard<'a> {
                 .modified
                 .is_some_and(|time| metadata.modified().ok() != Some(time))
         {
-            return Err(Error::other(
-                "source changed since discovery; refresh and retry",
-            ));
+            return Err(ReadError::SourceChanged(SourceMutation {
+                key: entry.key.clone(),
+                phase: MutationPhase::SinceDiscovery,
+            }));
         }
         let mut bytes = Vec::new();
         let mut read_bytes = 0;
@@ -122,22 +181,41 @@ impl<'a> Guard<'a> {
                 }
                 truncated |= bytes.len() > limit;
                 if artifacts.is_some() && !truncated && bytes.len() as u64 != size {
-                    return Err(Error::other("source size changed while being read"));
+                    return Err(ReadError::SourceChanged(SourceMutation {
+                        key: entry.key.clone(),
+                        phase: MutationPhase::WhileReading,
+                    }));
                 }
                 bytes.truncate(limit);
             }
         }
         cancel.check()?;
-        if inspect(&file)? != before
-            || inspect(&self.chain.open_source(self.root, &entry.key)?)? != before
-        {
-            return Err(Error::other(
-                "source changed while being read; refresh and retry",
-            ));
+        let after = inspect(&file)?;
+        if after != before {
+            return Err(ReadError::SourceChanged(SourceMutation {
+                key: entry.key.clone(),
+                phase: MutationPhase::WhileReading,
+            }));
+        }
+        let reopened = match self.chain.open_source(self.root, &entry.key) {
+            Ok(reopened) => inspect(&reopened)?,
+            Err(error) if error.kind() == ErrorKind::NotFound => {
+                return Err(ReadError::SourceChanged(SourceMutation {
+                    key: entry.key.clone(),
+                    phase: MutationPhase::WhileReading,
+                }));
+            }
+            Err(error) => return Err(error.into()),
+        };
+        if reopened != before {
+            return Err(ReadError::SourceChanged(SourceMutation {
+                key: entry.key.clone(),
+                phase: MutationPhase::WhileReading,
+            }));
         }
         self.chain.check()?;
         if artifacts.is_some() && !truncated && verified_wrapper(&bytes) {
-            return Err(Error::new(ErrorKind::PermissionDenied, "wrapper artifact"));
+            return Err(Error::new(ErrorKind::PermissionDenied, "wrapper artifact").into());
         }
         if !content {
             bytes.clear();

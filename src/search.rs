@@ -1,5 +1,5 @@
 //! Local repository search. Results retain only bounded snippets, not source bodies.
-#![allow(dead_code)] // Consumed by the native search UI in the next handoff.
+#![allow(dead_code)] // Shared by the native search UI and headless context adapter.
 use crate::{
     catalog::{Artifacts, Entry, EntryKind, EntryState, ResolvedRoot},
     catalog_policy::{protected, Reason},
@@ -241,10 +241,32 @@ pub(crate) struct Request {
     pub root: ResolvedRoot,
     pub entries: Vec<Entry>,
     pub artifacts: Vec<PathBuf>,
+    /// A catalog-validated snapshot lets headless generation retain the exact
+    /// artifact aliases excluded during discovery. GUI searches load paths as
+    /// before and leave this unset.
+    pub artifact_snapshot: Option<Artifacts>,
     pub discovery_complete: bool,
     pub candidates_capped: bool,
     pub retry: bool,
+    pub limits: Limits,
     pub matcher: Matcher,
+}
+
+/// Per-request ceilings. A caller may lower these to share the existing
+/// bounded search budget across a batch of queries.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Limits {
+    pub total_bytes: usize,
+    pub result_rows: usize,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            total_bytes: TOTAL_LIMIT,
+            result_rows: RESULT_LIMIT,
+        }
+    }
 }
 
 impl Request {
@@ -341,6 +363,7 @@ pub(crate) enum Skip {
     RegexLine,
     Unreadable,
     GuardedRead,
+    SourceChanged,
 }
 
 #[derive(Debug)]
@@ -358,6 +381,13 @@ pub(crate) struct Progress {
     pub skipped: usize,
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Caps {
+    pub candidates: bool,
+    pub total_bytes: bool,
+    pub result_rows: bool,
+}
+
 #[derive(Debug)]
 pub(crate) struct Results {
     pub revision: Revision,
@@ -366,6 +396,13 @@ pub(crate) struct Results {
     pub diagnostics: Vec<Diagnostic>,
     pub discovery_complete: bool,
     pub capped: bool,
+    pub caps: Caps,
+    /// Bytes charged against this request's total-byte ceiling. Read failures
+    /// charge the same conservative amount used by the existing budget.
+    pub budget_bytes: usize,
+    /// Retained independently of bounded diagnostics so the headless adapter
+    /// cannot mistake a changed source for an accepted partial search.
+    pub source_mutation: Option<source_read::SourceMutation>,
     pub interrupted: bool,
     pub single_file_retry: bool,
     pub error: Option<String>,
@@ -387,6 +424,7 @@ impl Results {
             && !self.capped
             && !self.interrupted
             && self.progress.skipped == 0
+            && self.source_mutation.is_none()
             && self.error.is_none()
     }
 
@@ -645,6 +683,9 @@ pub(crate) fn run(
                 diagnostics: Vec::new(),
                 discovery_complete: false,
                 capped: false,
+                caps: Caps::default(),
+                budget_bytes: 0,
+                source_mutation: None,
                 interrupted: false,
                 single_file_retry: false,
                 error: Some(format!("Could not start symbol search: {error}")),
@@ -667,6 +708,12 @@ fn run_inner(request: Request, cancel: &Cancellation, mut notify: impl FnMut(Pro
         diagnostics: Vec::new(),
         discovery_complete: request.discovery_complete,
         capped: request.candidates_capped,
+        caps: Caps {
+            candidates: request.candidates_capped,
+            ..Caps::default()
+        },
+        budget_bytes: 0,
+        source_mutation: None,
         interrupted: false,
         single_file_retry: request.retry,
         error: None,
@@ -679,15 +726,19 @@ fn run_inner(request: Request, cancel: &Cancellation, mut notify: impl FnMut(Pro
             return result;
         }
     };
-    let artifacts = match Artifacts::load(&request.artifacts, &request.root.path, cancel) {
-        Ok(artifacts) => artifacts,
-        Err(error) => {
-            result.error = Some(format!("Cannot validate artifact exclusions: {error}"));
-            result.interrupted = cancel.check().is_err();
-            return result;
-        }
+    let artifacts = match &request.artifact_snapshot {
+        Some(artifacts) => artifacts.clone(),
+        None => match Artifacts::load(&request.artifacts, &request.root.path, cancel) {
+            Ok(artifacts) => artifacts,
+            Err(error) => {
+                result.error = Some(format!("Cannot validate artifact exclusions: {error}"));
+                result.interrupted = cancel.check().is_err();
+                return result;
+            }
+        },
     };
-    let mut bytes_left = TOTAL_LIMIT;
+    let mut bytes_left = request.limits.total_bytes.min(TOTAL_LIMIT);
+    let result_limit = request.limits.result_rows.min(RESULT_LIMIT);
     let mut syntax_budget = SYNTAX_TOTAL_LIMIT;
     for entry in request.entries {
         if cancel.check().is_err() {
@@ -729,11 +780,14 @@ fn run_inner(request: Request, cancel: &Cancellation, mut notify: impl FnMut(Pro
         let required = entry.bytes.unwrap_or(limit as u64).min(limit as u64) as usize + 1;
         if required > bytes_left {
             result.capped = true;
+            result.caps.total_bytes = true;
             result.progress.examined -= 1;
             break;
         }
         let source = guard.read(&entry, limit, content, Some(&artifacts), cancel);
-        bytes_left -= source.as_ref().map_or(required, |source| source.read_bytes);
+        let charged = source.as_ref().map_or(required, |source| source.read_bytes);
+        bytes_left = bytes_left.saturating_sub(charged);
+        result.budget_bytes = result.budget_bytes.saturating_add(charged);
         let outcome = match source {
             Ok(source) if !source.truncated => {
                 request
@@ -744,7 +798,14 @@ fn run_inner(request: Request, cancel: &Cancellation, mut notify: impl FnMut(Pro
                 result.skip(entry.key, Skip::TooLarge, None);
                 continue;
             }
-            Err(error) => {
+            Err(source_read::ReadError::SourceChanged(mutation)) => {
+                result
+                    .source_mutation
+                    .get_or_insert_with(|| mutation.clone());
+                result.skip(entry.key, Skip::SourceChanged, Some(mutation.to_string()));
+                continue;
+            }
+            Err(source_read::ReadError::Io(error)) => {
                 if cancel.check().is_err() {
                     result.interrupted = true;
                     break;
@@ -756,8 +817,9 @@ fn run_inner(request: Request, cancel: &Cancellation, mut notify: impl FnMut(Pro
         match outcome {
             Ok(Some(row)) => {
                 result.progress.matching_files += 1;
-                if result.rows.len() == RESULT_LIMIT {
+                if result.rows.len() == result_limit {
                     result.capped = true;
+                    result.caps.result_rows = true;
                     break;
                 }
                 result.rows.push(row);
@@ -822,9 +884,11 @@ mod tests {
             root: ResolvedRoot { path, identity },
             entries,
             artifacts: vec![],
+            artifact_snapshot: None,
             discovery_complete: true,
             candidates_capped: false,
             retry: false,
+            limits: Limits::default(),
             matcher: Query {
                 mode,
                 text: text.into(),
@@ -1125,6 +1189,7 @@ mod tests {
         let wrapper = entry("wrapper.txt", FOOTER, dir.path());
         let changed = entry("changed.txt", "old", dir.path());
         write(dir.path(), "changed.txt", "changed source");
+        let valid = entry("valid.txt", "valid source", dir.path());
         let artifact = entry("out.txt", "ordinary bytes", dir.path());
         let alias = dir.path().join("alias.txt");
         fs::hard_link(dir.path().join("out.txt"), &alias).unwrap();
@@ -1134,12 +1199,24 @@ mod tests {
             dir.path(),
             Mode::Filename,
             ".txt",
-            vec![wrapper, changed, linked],
+            vec![wrapper, changed, linked, valid.clone()],
         );
         request.artifacts.push(artifact.key.as_path().to_owned());
         let result = run(request, &Cancellation::default(), |_| {});
-        assert!(result.rows.is_empty());
+        assert_eq!(
+            result
+                .rows
+                .iter()
+                .map(|row| row.key.clone())
+                .collect::<Vec<_>>(),
+            [valid.key.clone()]
+        );
+        assert!(!result.complete());
         assert_eq!(result.progress.skipped, 3);
+        let mutation = result.source_mutation.as_ref().unwrap();
+        assert_eq!(mutation.key, key("changed.txt"));
+        assert_eq!(mutation.phase, source_read::MutationPhase::SinceDiscovery);
+        assert_eq!(result.diagnostics[1].reason, Skip::SourceChanged);
         for (diagnostic, expected) in result.diagnostics.iter().zip([
             "wrapper artifact",
             "changed since discovery",
@@ -1180,6 +1257,8 @@ mod tests {
         let mut result = run(request, &Cancellation::default(), |_| {});
         assert!(!result.complete());
         assert!(result.capped);
+        assert!(result.caps.candidates);
+        assert!(!result.caps.total_bytes && !result.caps.result_rows);
         assert_eq!(result.progress.skipped, DIAGNOSTIC_LIMIT + 3);
         assert_eq!(result.diagnostics.len(), DIAGNOSTIC_LIMIT);
         for sort in [
@@ -1197,6 +1276,42 @@ mod tests {
                 .collect::<Vec<_>>();
             assert_eq!(paths, [key("a/hit"), key("two/hit"), key("z/other.txt")]);
         }
+    }
+
+    #[test]
+    fn byte_and_result_row_ceilings_are_distinguished() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = entry("hit.rs", "needle\n", dir.path());
+
+        let mut byte_limited = setup(dir.path(), Mode::Content, "needle", vec![source.clone()]);
+        byte_limited.limits.total_bytes = 0;
+        let result = run(byte_limited, &Cancellation::default(), |_| {});
+        assert!(result.capped && !result.complete());
+        assert_eq!(
+            result.caps,
+            Caps {
+                candidates: false,
+                total_bytes: true,
+                result_rows: false,
+            }
+        );
+        assert!(result.rows.is_empty());
+        assert_eq!(result.budget_bytes, 0);
+
+        let mut row_limited = setup(dir.path(), Mode::Content, "needle", vec![source]);
+        row_limited.limits.result_rows = 0;
+        let result = run(row_limited, &Cancellation::default(), |_| {});
+        assert!(result.capped && !result.complete());
+        assert_eq!(
+            result.caps,
+            Caps {
+                candidates: false,
+                total_bytes: false,
+                result_rows: true,
+            }
+        );
+        assert!(result.rows.is_empty());
+        assert_eq!(result.progress.matching_files, 1);
     }
 
     #[test]

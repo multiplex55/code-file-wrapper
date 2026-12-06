@@ -7,6 +7,7 @@ mod catalog_job;
 mod catalog_policy;
 mod cli;
 mod context;
+mod context_adapter;
 mod context_cli;
 mod context_selection;
 mod detail_transform;

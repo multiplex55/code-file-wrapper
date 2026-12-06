@@ -1,4 +1,4 @@
-//! Headless recipe parsing and preflight. Selection and publication are deliberately gated.
+//! Headless recipe parsing and preflight. Publication remains deliberately gated until M2-B.
 use crate::{
     context::RelativeKey,
     file_ops::is_git_component,
@@ -20,6 +20,7 @@ use std::{
 const MAX_INPUT: usize = 1024 * 1024;
 const MAX_TOTAL: usize = 8 * MAX_INPUT;
 const MAX_FILES: usize = 128;
+pub(crate) const MAX_SEARCH_QUERIES: usize = 64;
 
 macro_rules! modes {
     ($($name:ident { $($value:ident),+ }),+ $(,)?) => {$(
@@ -164,7 +165,7 @@ settings! {
     line_numbers: bool = false;
     #[arg(long, value_enum, help_heading = "Representation")]
     duplicates: Duplicates = Duplicates::Detect;
-    #[arg(long, help_heading = "Representation", help = "Root-relative representative (repeatable)")]
+    #[arg(long, help_heading = "Representation", help = "Selected root-relative representative for --duplicates omit (repeatable)")]
     duplicate_prefer: Vec<PathBuf> = Vec::new();
     #[arg(long, value_enum, help_heading = "Representation")]
     format: Format = Format::AiText;
@@ -238,6 +239,8 @@ Defaults: auto selection (extensions if filters supplied), recursive, smart
 exclusions and gitignore on; content/add/project/full search, case-insensitive;
 full detail, standard summary, detect duplicates, ai-text, text report,
 verified overwrite, no post-actions. Inputs: 1 MiB/file, 8 MiB total, 128 files.
+Search accepts at most 64 queries per invocation.
+Repeated queries share the 50,000-candidate, 128 MiB and 2,000-result limits.
 Generation, including dry-run, is not yet available.")]
 pub(crate) struct ContextArgs {
     #[arg(long, help_heading = "Paths")]
@@ -805,6 +808,11 @@ fn resolve(mut args: ContextArgs, launch: &Path) -> Result<Invocation, String> {
 }
 
 fn validate_options(options: &Options) -> Result<(), String> {
+    if options.search.len() > MAX_SEARCH_QUERIES {
+        return Err(format!(
+            "at most {MAX_SEARCH_QUERIES} --search queries are supported per invocation"
+        ));
+    }
     if options.quiet && options.verbose {
         return Err("--quiet and --verbose are mutually exclusive".into());
     }
@@ -814,8 +822,8 @@ fn validate_options(options: &Options) -> Result<(), String> {
     if options.format == Format::Tagged && !options.overview_file.is_empty() {
         return Err("overview files require --format ai-text".into());
     }
-    if options.duplicates == Duplicates::Off && !options.duplicate_prefer.is_empty() {
-        return Err("--duplicate-prefer requires duplicate detection".into());
+    if !options.duplicate_prefer.is_empty() && options.duplicates != Duplicates::Omit {
+        return Err("--duplicate-prefer requires --duplicates omit".into());
     }
     if options.search_subtree.is_some()
         && (!options.recursive || options.search_scope != SearchScope::Project)
@@ -865,7 +873,7 @@ pub(crate) fn run(args: ContextArgs) -> i32 {
         }
         Ok(Invocation::Generate(settings)) => {
             use crate::context_selection::Error;
-            match crate::context_selection::resolve(&settings, &Default::default()) {
+            match crate::context_adapter::resolve(&settings, &Default::default()) {
                 Ok(_) => {
                     eprintln!("Advanced context generation is not yet available (including dry-run). No output was written.");
                     1
@@ -1153,6 +1161,47 @@ detail_rule = ["src/a=b.rs=path-only"]
         .unwrap();
         let cleared = resolved(&["--config", "context.toml"], dir);
         assert!(cleared.queries.is_empty() && cleared.search_extensions.is_empty());
+    }
+
+    #[test]
+    fn search_batches_and_duplicate_preferences_have_explicit_limits() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let mut flags = vec!["--dir".to_owned(), ".".to_owned()];
+        for index in 0..=MAX_SEARCH_QUERIES {
+            flags.extend(["--search".to_owned(), format!("query-{index}")]);
+        }
+        let references: Vec<_> = flags.iter().map(String::as_str).collect();
+        assert!(failure(&references, dir).contains("--search queries"));
+
+        assert!(failure(
+            &[
+                "--dir",
+                ".",
+                "--duplicates",
+                "detect",
+                "--duplicate-prefer",
+                "src/main.rs",
+            ],
+            dir
+        )
+        .contains("--duplicates omit"));
+        let omit = resolved(
+            &[
+                "--dir",
+                ".",
+                "--duplicates",
+                "omit",
+                "--duplicate-prefer",
+                "src/main.rs",
+            ],
+            dir,
+        );
+        assert_eq!(omit.options.duplicates, Duplicates::Omit);
+        assert_eq!(
+            omit.duplicate_prefer,
+            [RelativeKey::new(Path::new("src/main.rs")).unwrap()]
+        );
     }
 
     #[test]

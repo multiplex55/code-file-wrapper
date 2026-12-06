@@ -77,6 +77,9 @@ pub(crate) struct PackageOptions {
     pub detect_duplicates: bool,
     pub omit_duplicates: bool,
     pub representatives: std::collections::BTreeSet<RelativeKey>,
+    /// Headless callers reject a preference that cannot represent an
+    /// equivalent omitted duplicate. Existing GUI snapshots remain permissive.
+    pub require_representative_equivalence: bool,
 }
 
 #[cfg(test)]
@@ -535,6 +538,7 @@ pub(crate) fn render_plan<'a>(
     let mut analysis = None;
     let mut aliases = BTreeMap::new();
     if let Some(options) = omit {
+        let mut equivalent_representatives = std::collections::BTreeSet::new();
         let first = render_pass(
             plan,
             io::sink(),
@@ -578,6 +582,13 @@ pub(crate) fn render_plan<'a>(
                 }
             }
             for group in classes {
+                if group.len() > 1 {
+                    for key in &group {
+                        if options.representatives.contains(*key) {
+                            equivalent_representatives.insert((**key).clone());
+                        }
+                    }
+                }
                 let representative = group
                     .iter()
                     .copied()
@@ -586,6 +597,21 @@ pub(crate) fn render_plan<'a>(
                 for key in group.into_iter().filter(|k| *k != representative) {
                     aliases.insert(key.clone(), representative.clone());
                 }
+            }
+        }
+        if options.require_representative_equivalence {
+            if let Some(key) = options
+                .representatives
+                .difference(&equivalent_representatives)
+                .next()
+            {
+                return Err(Error::new(
+                    ErrorKind::InvalidInput,
+                    format!(
+                        "preferred duplicate representative {} is not equivalent to another selected representation",
+                        crate::project_summary::path(key)
+                    ),
+                ));
             }
         }
         analysis = Some(first);
@@ -1083,6 +1109,7 @@ mod tests {
             detect_duplicates: true,
             omit_duplicates: false,
             representatives: Default::default(),
+            require_representative_equivalence: false,
         }
     }
 
