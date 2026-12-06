@@ -297,7 +297,8 @@ fn resolve_with_hook(
         .include
         .iter()
         .zip(matched)
-        .filter_map(|(glob, hit)| (!hit).then(|| glob.clone()))
+        .filter(|(_, hit)| !*hit)
+        .map(|(glob, _)| glob.to_owned())
         .collect();
     Ok(Baseline {
         root,

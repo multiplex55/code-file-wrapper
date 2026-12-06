@@ -1209,7 +1209,7 @@ mod tests {
                 .iter()
                 .map(|row| row.key.clone())
                 .collect::<Vec<_>>(),
-            [valid.key.clone()]
+            std::slice::from_ref(&valid.key)
         );
         assert!(!result.complete());
         assert_eq!(result.progress.skipped, 3);

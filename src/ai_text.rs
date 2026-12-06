@@ -37,7 +37,9 @@ fn recognize(mut rest: &str) -> Option<()> {
     fn json_line(rest: &mut &str) -> Option<Value> {
         let (line, tail) = rest.split_once('\n')?;
         let value: Value = serde_json::from_str(line).ok()?;
-        if value.to_string() != line {
+        // Canonical JSON is part of the wire contract; require exact bytes.
+        let canonical = value.to_string();
+        if canonical.as_bytes() != line.as_bytes() {
             return None;
         }
         *rest = tail;
@@ -78,7 +80,9 @@ fn recognize(mut rest: &str) -> Option<()> {
         let (header, tail) = source.split_once("]\n")?;
         let (path, count) = header.rsplit_once(' ')?;
         let decoded: String = serde_json::from_str(path).ok()?;
-        if json!(&decoded).to_string() != path {
+        // Reject alternate path escapes, even when they decode to the same string.
+        let canonical = json!(&decoded).to_string();
+        if canonical.as_bytes() != path.as_bytes() {
             return None;
         }
         let key = key(&decoded)?;
@@ -361,10 +365,9 @@ fn recognize(mut rest: &str) -> Option<()> {
     {
         return None;
     }
-    if rest.starts_with("[Task instructions: ") {
-        if named(&mut rest, "Task instructions")?.is_empty() {
-            return None;
-        }
+    if rest.starts_with("[Task instructions: ") && named(&mut rest, "Task instructions")?.is_empty()
+    {
+        return None;
     }
     (rest == END).then_some(())
 }
@@ -704,6 +707,68 @@ pub(crate) fn source(out: &mut impl Write, path: &str, text: &str) -> io::Result
 
 const SOURCE_END: &str = "\n[End Source]\n";
 
+fn source_header(path: &str, len: usize) -> String {
+    format!("[Source: {} {len}]\n", json!(path))
+}
+
+pub(crate) fn source_overhead(path: &str, len: usize) -> usize {
+    source_header(path, len).len() + SOURCE_END.len()
+}
+
+pub(crate) fn delivery(
+    out: &mut impl Write,
+    options: &Options,
+    entries: &BTreeMap<RelativeKey, Representation>,
+    detail: &PackageDetail,
+    annotated: bool,
+    cancel: &Cancellation,
+) -> io::Result<()> {
+    writeln!(out, "[Delivery]")?;
+    writeln!(
+        out,
+        "{}",
+        json!({
+            "selected": entries.len(), "frames": detail.files.len(),
+            "path_only": detail.files.values().filter(|f| f.actual == crate::context::Detail::PathOnly).count(),
+            "aliases": detail.aliases.len(), "skips": detail.skips.len(),
+            "original_line_numbers": annotated, "plan_complete": options.plan_complete,
+            "complete": options.plan_complete && detail.skips.is_empty()
+                && !detail.manifest_evidence_capped && detail.incomplete_manifests == 0,
+            "manifest_evidence_capped": detail.manifest_evidence_capped,
+            "incomplete_manifests": detail.incomplete_manifests,
+        })
+    )?;
+    for (key, representation) in entries {
+        cancel.check()?;
+        let path = key.as_path().to_str().expect("validated v2 path");
+        let row = if let Some(stats) = detail.files.get(key) {
+            let ranges = match &representation.coverage {
+                Coverage::Full => None,
+                Coverage::Excerpts { lines, .. } => Some(
+                    lines
+                        .iter()
+                        .map(|range| [range.first.get(), range.last.get()])
+                        .collect::<Vec<_>>(),
+                ),
+            };
+            json!({
+                "path": path, "requested": stats.requested.label(), "actual": stats.actual.label(),
+                "fallback": stats.fallback, "excerpt_ranges": ranges,
+                "source_bytes": stats.after.bytes, "source_lines": stats.after.lines,
+                "omitted_bytes": stats.before.bytes - stats.after.bytes,
+            })
+        } else if let Some(target) = detail.aliases.get(key) {
+            json!({"path": path, "alias": target.as_path().to_str().expect("validated v2 path")})
+        } else if let Some(reason) = detail.skips.get(key) {
+            json!({"path": path, "skip": reason})
+        } else {
+            return Err(io::Error::other("missing selected path delivery record"));
+        };
+        writeln!(out, "{row}")?;
+    }
+    writeln!(out, "[End Delivery]")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -848,66 +913,4 @@ mod tests {
             format!("// {MARKER}").as_bytes()
         ));
     }
-}
-
-fn source_header(path: &str, len: usize) -> String {
-    format!("[Source: {} {len}]\n", json!(path))
-}
-
-pub(crate) fn source_overhead(path: &str, len: usize) -> usize {
-    source_header(path, len).len() + SOURCE_END.len()
-}
-
-pub(crate) fn delivery(
-    out: &mut impl Write,
-    options: &Options,
-    entries: &BTreeMap<RelativeKey, Representation>,
-    detail: &PackageDetail,
-    annotated: bool,
-    cancel: &Cancellation,
-) -> io::Result<()> {
-    writeln!(out, "[Delivery]")?;
-    writeln!(
-        out,
-        "{}",
-        json!({
-            "selected": entries.len(), "frames": detail.files.len(),
-            "path_only": detail.files.values().filter(|f| f.actual == crate::context::Detail::PathOnly).count(),
-            "aliases": detail.aliases.len(), "skips": detail.skips.len(),
-            "original_line_numbers": annotated, "plan_complete": options.plan_complete,
-            "complete": options.plan_complete && detail.skips.is_empty()
-                && !detail.manifest_evidence_capped && detail.incomplete_manifests == 0,
-            "manifest_evidence_capped": detail.manifest_evidence_capped,
-            "incomplete_manifests": detail.incomplete_manifests,
-        })
-    )?;
-    for (key, representation) in entries {
-        cancel.check()?;
-        let path = key.as_path().to_str().expect("validated v2 path");
-        let row = if let Some(stats) = detail.files.get(key) {
-            let ranges = match &representation.coverage {
-                Coverage::Full => None,
-                Coverage::Excerpts { lines, .. } => Some(
-                    lines
-                        .iter()
-                        .map(|range| [range.first.get(), range.last.get()])
-                        .collect::<Vec<_>>(),
-                ),
-            };
-            json!({
-                "path": path, "requested": stats.requested.label(), "actual": stats.actual.label(),
-                "fallback": stats.fallback, "excerpt_ranges": ranges,
-                "source_bytes": stats.after.bytes, "source_lines": stats.after.lines,
-                "omitted_bytes": stats.before.bytes - stats.after.bytes,
-            })
-        } else if let Some(target) = detail.aliases.get(key) {
-            json!({"path": path, "alias": target.as_path().to_str().expect("validated v2 path")})
-        } else if let Some(reason) = detail.skips.get(key) {
-            json!({"path": path, "skip": reason})
-        } else {
-            return Err(io::Error::other("missing selected path delivery record"));
-        };
-        writeln!(out, "{row}")?;
-    }
-    writeln!(out, "[End Delivery]")
 }
