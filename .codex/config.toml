@@ -1,0 +1,35 @@
+
+model = "gpt-6.2-sol"
+model_reasoning_effort = "low"
+service_tier = "default"
+# Preserve the dedicated reasoning setting for explicit Plan mode.
+plan_mode_reasoning_effort = "high"
+
+developer_instructions = """
+Maximize accepted milestones and verified functionality per percentage point
+of weekly Codex allowance. Time is secondary. Preserve the approved goal,
+AGENTS.md, branch policy, functional parity and acceptance requirements.
+
+Use bulk_implementer (Luna High) for established-pattern or mechanical work,
+implementer (Luna Max) for bounded nontrivial work, and complex_implementer
+(Sol Low) for architectural, cross-component, shared or high-risk work.
+Prefer Luna for 60–80% of eligible initial implementation assignments when
+correctness permits. Escalate difficult blockers to escalation_implementer
+(Sol Medium), or supported Sol High when warranted. Avoid repeated weak retries.
+Use explorer (Luna High) for bounded routine discovery. Reuse approved
+handoffs before invoking planner (Sol Low), and use reviewer (Sol Low) for
+coherent batches and earlier review where risk requires it.
+
+Keep no more than six concurrent threads. Assign disjoint ownership, reuse
+discovery, minimize polling and repeated context, and retire completed agents.
+Centralize shared edits, Git, Cargo and native verification. Keep one heavy
+Cargo process and one native desktop controller, and preserve the goal's
+verification cadence and acceptance evidence. Track allocation, acceptance,
+rework, escalation and measured allowance in existing checkpoints.
+"""
+
+[agents]
+enabled = true
+max_concurrent_threads_per_session = 6
+default_subagent_model = "gpt-6.2-sol"
+default_subagent_reasoning_effort = "low"
