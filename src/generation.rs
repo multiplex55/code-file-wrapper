@@ -70,6 +70,25 @@ pub(crate) struct ExportPlan {
     preview_budget: Option<PreviewBudget>,
     headless_rows: Option<crate::catalog::Entries>,
     search_revisions: BTreeMap<RelativeKey, Fingerprint>,
+    ai_text: Option<crate::ai_text::Options>,
+}
+
+impl ExportPlan {
+    pub(crate) fn use_ai_text(&mut self, options: crate::ai_text::Options) -> io::Result<()> {
+        if self.legacy_recursive.is_some()
+            || self
+                .entries
+                .keys()
+                .any(|key| key.as_path().to_str().is_none())
+        {
+            return Err(Error::new(
+                ErrorKind::InvalidInput,
+                "AI text requires explicit selection with UTF-8 relative paths",
+            ));
+        }
+        self.ai_text = Some(options);
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -265,6 +284,7 @@ fn prepare_plan_with_budget(
         preview_budget,
         headless_rows: None,
         search_revisions: BTreeMap::new(),
+        ai_text: None,
     })
 }
 
@@ -505,6 +525,12 @@ fn publish_plan_checked(
     accept_render: impl FnOnce(&PackageDetail, &WriteFolderTagsSummary) -> io::Result<()>,
     check_inputs: impl FnOnce() -> io::Result<()>,
 ) -> io::Result<GenerationSummary> {
+    if plan.ai_text.is_some() {
+        return Err(Error::new(
+            ErrorKind::Unsupported,
+            "AI text publication requires strict format recognition",
+        ));
+    }
     cancel.check()?;
     let mut temporary = plan.destination.temporary(cancel)?;
     let (rendered, expected_bytes) = {
@@ -843,6 +869,7 @@ fn render_pass<'a>(
     prepass: bool,
 ) -> io::Result<Rendered<'a>> {
     let mut output = ByteCounter(output, 0);
+    let ai_text = plan.ai_text.as_ref().filter(|_| !prepass);
     let mut counts = WriteFolderTagsSummary::default();
     let mut sources = Vec::new();
     let mut detail = PackageDetail {
@@ -850,12 +877,20 @@ fn render_pass<'a>(
         aliases,
         ..Default::default()
     };
+    if let Some(options) = ai_text {
+        output.write_all(crate::ai_text::GUIDE.as_bytes())?;
+        for overview in &options.overview {
+            cancel.check()?;
+            crate::ai_text::block(&mut output, "Project overview", overview)?;
+        }
+        detail.overhead_bytes = output.1;
+    }
     type CandidateGroup<'a> = Vec<(Stamp, Vec<&'a RelativeKey>)>;
     let mut candidates: BTreeMap<(Fingerprint, usize), CandidateGroup<'_>> = BTreeMap::new();
     let mut manifests = BTreeMap::new();
     let budget = plan.preview_budget.as_ref();
     let record_skip = |detail: &mut PackageDetail, key: &RelativeKey, reason| {
-        if plan.package.is_some() {
+        if plan.package.is_some() || plan.ai_text.is_some() {
             detail.skips.insert(key.clone(), reason);
         }
     };
@@ -1049,7 +1084,7 @@ fn render_pass<'a>(
             continue;
         }
         let rendered;
-        let frame_bytes = 2 * tag.len() + "<>\n\n</>\n\n".len();
+        let mut frame_bytes = 2 * tag.len() + "<>\n\n</>\n\n".len();
         let body = if plan.legacy_recursive.is_some() {
             let lines = crate::source_span::lines(&contents).count();
             detail.before.bytes += contents.len();
@@ -1084,6 +1119,9 @@ fn render_pass<'a>(
                 file.check_preview_size(plan.annotate_original_lines, cancel)?;
             }
             rendered = file.render(&contents, plan.annotate_original_lines, cancel)?;
+            if ai_text.is_some() {
+                frame_bytes = crate::ai_text::source_overhead(tag, rendered.len());
+            }
             file.stats.overhead_bytes = rendered.len() - file.stats.after.bytes + frame_bytes;
             detail.overhead_bytes += file.stats.overhead_bytes;
             detail.before.bytes += file.stats.before.bytes;
@@ -1093,7 +1131,8 @@ fn render_pass<'a>(
             detail.files.insert(key.clone(), file.stats);
             rendered.as_ref()
         };
-        if (plan.destination.is_in_root() || plan.headless_rows.is_some())
+        if ai_text.is_none()
+            && (plan.destination.is_in_root() || plan.headless_rows.is_some())
             && !unambiguous_frame(tag, body)
         {
             return Err(Error::new(
@@ -1104,7 +1143,11 @@ fn render_pass<'a>(
                 ),
             ));
         }
-        writeln!(output, "<{tag}>\n{body}\n</{tag}>\n")?;
+        if ai_text.is_some() {
+            crate::ai_text::source(&mut output, tag, body)?;
+        } else {
+            writeln!(output, "<{tag}>\n{body}\n</{tag}>\n")?;
+        }
         counts.files_written += 1;
     }
     cancel.check()?;
@@ -1172,22 +1215,62 @@ fn render_pass<'a>(
             detail.manifest_evidence_capped = capped;
         }
         let start = output.1;
-        crate::project_summary::write(
-            &mut output,
-            options,
-            plan.root.file_name(),
-            &plan.entries,
-            &manifests,
-            &detail,
-            cancel,
-        )?;
+        let mut summary = Vec::new();
+        let sink: &mut dyn Write = if ai_text.is_some() {
+            &mut summary
+        } else {
+            &mut output
+        };
+        if ai_text.is_none() || options.mode != crate::project_summary::Mode::Disabled {
+            crate::project_summary::write(
+                sink,
+                options,
+                plan.root.file_name(),
+                &plan.entries,
+                &manifests,
+                &detail,
+                cancel,
+            )?;
+        }
+        if !summary.is_empty() {
+            let text = std::str::from_utf8(&summary).map_err(Error::other)?;
+            crate::ai_text::block(&mut output, "Project summary", text)?;
+        }
         detail.overhead_bytes += output.1 - start;
     }
-    output.write_all(FOOTER.as_bytes())?;
-    detail.overhead_bytes += FOOTER.len();
-    if plan.include_instructions {
-        writeln!(output, "\n[Additional Commands]\n{}\n", plan.instructions)?;
-        detail.overhead_bytes += "\n[Additional Commands]\n\n\n".len() + plan.instructions.len();
+    if let Some(options) = ai_text {
+        let start = output.1;
+        crate::ai_text::delivery(
+            &mut output,
+            options,
+            &plan.entries,
+            &detail,
+            plan.annotate_original_lines,
+            cancel,
+        )?;
+        if plan.include_instructions {
+            crate::ai_text::block(&mut output, "Task instructions", &plan.instructions)?;
+        }
+        output.write_all(crate::ai_text::END.as_bytes())?;
+        detail.overhead_bytes += output.1 - start;
+    } else {
+        output.write_all(FOOTER.as_bytes())?;
+        detail.overhead_bytes += FOOTER.len();
+        if plan.include_instructions {
+            let start = output.1;
+            if plan.headless_rows.is_some() {
+                // Match the strict tagged recognizer's legacy envelope
+                // without changing either the composed text or GUI bytes.
+                writeln!(
+                    output,
+                    "\n[Additional Commands]\n\n{}\n\n",
+                    plan.instructions
+                )?;
+            } else {
+                writeln!(output, "\n[Additional Commands]\n{}\n", plan.instructions)?;
+            }
+            detail.overhead_bytes += output.1 - start;
+        }
     }
     detail.package_bytes = output.1;
     Ok(Rendered {
@@ -1479,6 +1562,115 @@ mod tests {
             representatives: Default::default(),
             require_representative_equivalence: false,
         }
+    }
+
+    #[test]
+    fn ai_text_disabled_summary_crlf_collisions_and_publication_gate() -> io::Result<()> {
+        let dir = tempdir()?;
+        let root = dir.path().canonicalize()?;
+        let output = root.join("out.txt");
+        let rust = "// π\r\n[End Source]\r\n</a.rs>";
+        let js = "export const x = 1;\r\n";
+        fs::write(root.join("a.rs"), rust)?;
+        fs::write(root.join("alias.rs"), rust)?;
+        fs::write(root.join("bad.rs"), [0xff])?;
+        fs::write(root.join("web.js"), js)?;
+        let mut req = request(root, output.clone());
+        req.selection = SelectionPolicy::Explicit {
+            files: ["web.js", "alias.rs", "bad.rs", "a.rs"]
+                .map(selected)
+                .to_vec(),
+            default_detail: Detail::Full,
+            annotate_original_lines: false,
+        };
+        req.composed_instructions = Some("Explain π.".into());
+        let cancel = Cancellation::default();
+        let mut package = package_fixture(crate::project_summary::Mode::Disabled);
+        package.omit_duplicates = true;
+        let mut plan = prepare_bound_plan(&req, &cancel, |_| {}, None, Some(package))?;
+        plan.use_ai_text(crate::ai_text::Options {
+            overview: vec!["[End Project overview]".into()],
+            plan_complete: true,
+        })?;
+        let mut bytes = Vec::new();
+        let rendered = render_plan(&plan, &mut bytes, &cancel, |_| {})?;
+        let expected = format!(
+            concat!(
+                "{}[Project overview: 22]\n[End Project overview]\n[End Project overview]\n",
+                "[Source: \"a.rs\" {}]\n{}\n[End Source]\n",
+                "[Source: \"web.js\" {}]\n{}\n[End Source]\n",
+                "[Delivery]\n",
+                "{{\"aliases\":1,\"complete\":false,\"frames\":2,\"incomplete_manifests\":0,\"manifest_evidence_capped\":false,\"original_line_numbers\":false,\"path_only\":0,\"plan_complete\":true,\"selected\":4,\"skips\":1}}\n",
+                "{{\"actual\":\"Full source\",\"excerpt_ranges\":null,\"fallback\":null,\"omitted_bytes\":0,\"path\":\"a.rs\",\"requested\":\"Full source\",\"source_bytes\":{},\"source_lines\":3}}\n",
+                "{{\"alias\":\"a.rs\",\"path\":\"alias.rs\"}}\n",
+                "{{\"path\":\"bad.rs\",\"skip\":\"unsupported encoding\"}}\n",
+                "{{\"actual\":\"Full source\",\"excerpt_ranges\":null,\"fallback\":null,\"omitted_bytes\":0,\"path\":\"web.js\",\"requested\":\"Full source\",\"source_bytes\":{},\"source_lines\":1}}\n",
+                "[End Delivery]\n[Task instructions: 11]\nExplain π.\n[End Task instructions]\n{}"
+            ),
+            crate::ai_text::GUIDE, rust.len(), rust, js.len(), js, rust.len(), js.len(), crate::ai_text::END,
+        );
+        assert_eq!(bytes, expected.as_bytes());
+        assert_eq!(
+            rendered.detail.after.bytes + rendered.detail.overhead_bytes,
+            bytes.len()
+        );
+        assert_eq!(
+            publish_plan(plan, &cancel, |_| {}, |_| Ok(()))
+                .unwrap_err()
+                .kind(),
+            ErrorKind::Unsupported
+        );
+        assert!(!output.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn ai_text_checked_in_golden_with_summary_and_omissions() -> io::Result<()> {
+        let dir = tempdir()?;
+        let root = dir.path().canonicalize()?.join("example");
+        fs::create_dir(&root)?;
+        fs::write(root.join("a.rs"), "// π\n[End Source]\n</a.rs>")?;
+        fs::copy(root.join("a.rs"), root.join("alias.rs"))?;
+        fs::write(root.join("notes.md"), "Not delivered.\n")?;
+        fs::write(root.join("web.js"), "export const x = 1;\n")?;
+        let mut path_only = selected("notes.md");
+        path_only.detail = Some(Detail::PathOnly);
+        let mut req = request(root.clone(), root.join("out.txt"));
+        req.selection = SelectionPolicy::Explicit {
+            files: vec![
+                selected("web.js"),
+                path_only,
+                selected("alias.rs"),
+                selected("a.rs"),
+            ],
+            default_detail: Detail::Full,
+            annotate_original_lines: false,
+        };
+        req.composed_instructions = Some("Explain π.".into());
+        let cancel = Cancellation::default();
+        let mut package = package_fixture(crate::project_summary::Mode::Compact);
+        package.omit_duplicates = true;
+        let facts = Arc::get_mut(&mut package.facts).unwrap();
+        facts.detection.languages.extend([
+            crate::detection::LanguageKind::Rust,
+            crate::detection::LanguageKind::JavaScript,
+        ]);
+        facts
+            .detection
+            .projects
+            .insert(crate::detection::ProjectKind::RustCargo);
+        let mut plan = prepare_bound_plan(&req, &cancel, |_| {}, None, Some(package))?;
+        plan.use_ai_text(crate::ai_text::Options {
+            overview: vec!["[End Project overview]".into()],
+            plan_complete: true,
+        })?;
+        let mut bytes = Vec::new();
+        render_plan(&plan, &mut bytes, &cancel, |_| {})?;
+        assert_eq!(
+            String::from_utf8(bytes).map_err(Error::other)?,
+            include_str!("../tests/fixtures/ai-context-v2.txt"),
+        );
+        Ok(())
     }
 
     #[test]

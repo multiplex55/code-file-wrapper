@@ -242,8 +242,8 @@ verified overwrite, no post-actions. Inputs: 1 MiB/file, 8 MiB total, 128 files.
 Search accepts at most 64 queries per invocation.
 Repeated queries share the 50,000-candidate, 128 MiB and 2,000-result limits.
 Dry-run plans only (no output or post-actions). Publication currently requires
-explicit --format tagged; ai-text publication and instruction composition are
-not yet available. No fallback is performed.
+explicit --format tagged; ai-text publication awaits strict recognition.
+No fallback is performed.
 Verified overwrite requires a complete recognized wrapper even outside the
 project (unlike legacy run). Never refuses any existing file. External can
 replace ordinary files only outside the project. No mode bypasses input, alias

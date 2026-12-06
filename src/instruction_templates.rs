@@ -744,6 +744,64 @@ pub(crate) fn compose_templates(
     }
 }
 
+/// Headless composition uses the same expansion and unused-field rules as
+/// the GUI, but only the built-ins listed by the headless discovery command.
+pub(crate) fn compose_headless(
+    presets: &[PresetCommand],
+    requested: &[String],
+    variables: &TemplateVariables,
+) -> Result<String, String> {
+    let mut available = LegacyTemplateSet::from_presets(presets.to_vec()).definitions();
+    let mut selected = available
+        .iter()
+        .map(|template| TemplateSelection {
+            id: template.id.clone(),
+            expand_legacy: false,
+        })
+        .collect::<Vec<_>>();
+    if !requested.is_empty() {
+        let rich = builtins();
+        for name in requested {
+            let template = if let Some(by_id) = rich.iter().find(|t| t.id == *name) {
+                by_id
+            } else {
+                let mut matches = rich.iter().filter(|t| t.name.eq_ignore_ascii_case(name));
+                let found = matches
+                    .next()
+                    .ok_or_else(|| format!("unknown rich template '{name}'"))?;
+                if matches.next().is_some() {
+                    return Err(format!(
+                        "ambiguous rich template name '{name}'; use its stable ID"
+                    ));
+                }
+                found
+            };
+            selected.push(TemplateSelection {
+                id: TemplateId::Rich(template.id.clone()),
+                expand_legacy: false,
+            });
+        }
+        available.extend(rich.into_iter().map(|t| TemplateDefinition {
+            id: TemplateId::Rich(t.id),
+            name: t.name,
+            text: t.text,
+            kind: TemplateKind::Rich,
+        }));
+    }
+    let composed = compose_templates(&available, &selected, variables);
+    if let Some(issue) = composed.issues.first() {
+        // Don't echo template body fragments or user instruction text.
+        return Err(match issue {
+            TemplateIssue::UnresolvedVariable(_) => {
+                "unresolved placeholder in rich template; use \\{{ to escape a literal opener"
+                    .into()
+            }
+            _ => issue.to_string(),
+        });
+    }
+    Ok(composed.text)
+}
+
 fn push_issue(issues: &mut Vec<TemplateIssue>, issue: TemplateIssue) {
     if !issues.contains(&issue) {
         issues.push(issue);

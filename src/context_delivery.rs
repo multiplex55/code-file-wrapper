@@ -146,22 +146,56 @@ pub(crate) fn run(settings: &ResolvedSettings) -> i32 {
     code
 }
 
-fn has_deferred_instructions(settings: &ResolvedSettings) -> bool {
+fn instruction_inputs(
+    settings: &ResolvedSettings,
+    selected: usize,
+    language: Option<&str>,
+) -> Result<(Vec<String>, String), String> {
     let o = &settings.options;
-    !o.overview_file.is_empty()
-        || !o.template.is_empty()
-        || !settings.presets.is_empty()
-        || !o.additional_file.is_empty()
-        || o.additional.is_some()
-        || o.task.is_some()
-        || o.task_file.is_some()
-        || o.constraints.is_some()
-        || o.constraints_file.is_some()
-        || o.response_requirements.is_some()
-        || o.response_requirements_file.is_some()
-        || o.acceptance.is_some()
-        || o.acceptance_file.is_some()
-        || o.project_instructions_file.is_some()
+    let read = |path: &Path| {
+        settings
+            .inputs
+            .iter()
+            .find(|input| input.requested == path)
+            .map(|input| input.text.clone())
+            .ok_or_else(|| "missing validated instruction input".to_owned())
+    };
+    let join = |paths: &[std::path::PathBuf], text: Option<&str>| -> Result<String, String> {
+        let mut texts = paths
+            .iter()
+            .map(|path| read(path))
+            .collect::<Result<Vec<_>, _>>()?;
+        texts.extend(text.map(str::to_owned));
+        texts.retain(|text| !text.is_empty());
+        Ok(texts.join("\n\n"))
+    };
+    let variables = crate::instruction_templates::TemplateVariables {
+        project_name: settings
+            .root
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("Unknown project")
+            .into(),
+        primary_language: language.unwrap_or("Unknown language").into(),
+        selected_file_count: selected,
+        task_description: join(o.task_file.as_slice(), o.task.as_deref())?,
+        coding_constraints: join(o.constraints_file.as_slice(), o.constraints.as_deref())?,
+        output_requirements: join(
+            o.response_requirements_file.as_slice(),
+            o.response_requirements.as_deref(),
+        )?,
+        project_instructions: join(o.project_instructions_file.as_slice(), None)?,
+        acceptance_criteria: join(o.acceptance_file.as_slice(), o.acceptance.as_deref())?,
+        additional_instructions: join(&o.additional_file, o.additional.as_deref())?,
+    };
+    let overview = o
+        .overview_file
+        .iter()
+        .map(|p| read(p))
+        .collect::<Result<Vec<_>, _>>()?;
+    let instructions =
+        crate::instruction_templates::compose_headless(&settings.presets, &o.template, &variables)?;
+    Ok((overview, instructions))
 }
 
 fn execute(
@@ -196,12 +230,6 @@ fn execute(
         return report.fail(
             2,
             "ai-text publication is not yet available; use explicit --format tagged (no fallback)",
-        );
-    }
-    if !o.dry_run && has_deferred_instructions(settings) {
-        return report.fail(
-            2,
-            "instruction composition is not yet available; no instructions were silently omitted",
         );
     }
     if o.open
@@ -356,12 +384,25 @@ fn execute(
         }
     }
     let validate_live = || check_live(settings, &baseline.controls, cancel);
+    let (overview, instructions) = match instruction_inputs(
+        settings,
+        files.len(),
+        package
+            .facts
+            .detection
+            .languages
+            .first()
+            .map(|language| language.label()),
+    ) {
+        Ok(inputs) => inputs,
+        Err(error) => return report.fail(2, error),
+    };
     if o.dry_run {
         report.warnings.push("Plan only: selected bodies, representations, duplicates and output bytes are not verified by rendering.".into());
-        if o.format == Format::AiText || has_deferred_instructions(settings) {
-            report.warnings.push(
-                "The requested ai-text format or instructions cannot yet be published.".into(),
-            );
+        if o.format == Format::AiText {
+            report
+                .warnings
+                .push("The requested ai-text format cannot yet be published.".into());
         }
         if let Err(error) = validate_live()
             .and_then(|()| baseline.publication.check(cancel))
@@ -377,11 +418,11 @@ fn execute(
         selection,
         additional_commands: String::new(),
         preset_texts: Vec::new(),
-        composed_instructions: None,
+        composed_instructions: Some(instructions),
         copy_to_clipboard: false,
         open_after: false,
     };
-    let plan = match generation::prepare_headless_plan(
+    let mut plan = match generation::prepare_headless_plan(
         &request,
         cancel,
         baseline.root.identity,
@@ -393,6 +434,14 @@ fn execute(
         Ok(plan) => plan,
         Err(error) => return report.fail(1, error),
     };
+    if o.format == Format::AiText {
+        if let Err(error) = plan.use_ai_text(crate::ai_text::Options {
+            overview,
+            plan_complete,
+        }) {
+            return report.fail(2, error);
+        }
+    }
     let mut render_complete = true;
     let mut previous_phase = None;
     let result = generation::publish_headless_plan(
@@ -596,6 +645,64 @@ mod tests {
         fs::create_dir(dir.path().join("project")).unwrap();
         fs::write(dir.path().join("project/keep.rs"), "fn keep() {}\n").unwrap();
         dir
+    }
+
+    #[test]
+    fn instruction_and_overview_snapshots_are_fresh_and_independent() {
+        let dir = fixture();
+        let root = dir.path();
+        fs::write(root.join("overview.txt"), "overview π\r\n").unwrap();
+        fs::write(root.join("task.txt"), "first task").unwrap();
+        fs::write(root.join("recipe.toml"),
+            "version = 1\ndir = 'project'\noverview_file = ['overview.txt']\ntask_file = 'task.txt'\ntask = 'inline {{PROJECT_NAME}}'\ntemplate = ['builtin-bug-diagnosis', 'Explanation']\n").unwrap();
+        let resolve = || crate::context_cli::tests::resolved(&["--config", "recipe.toml"], root);
+        let first = resolve();
+        let (overview, instructions) = instruction_inputs(&first, 2, Some("Rust")).unwrap();
+        assert_eq!(overview, ["overview π\r\n"]);
+        assert!(instructions.starts_with(
+            "Diagnose the reported problem in project from the supplied 2 selected file entries."
+        ));
+        assert!(instructions.contains("\n\nExplain the supplied project code"));
+        assert!(instructions.ends_with("## Primary task\nfirst task\n\ninline {{PROJECT_NAME}}"));
+        assert!(!instructions.contains("overview"));
+        fs::write(root.join("overview.txt"), "new overview").unwrap();
+        fs::write(root.join("task.txt"), "second task").unwrap();
+        let second = resolve();
+        let (overview, instructions) = instruction_inputs(&second, 2, Some("Rust")).unwrap();
+        assert_eq!(overview, ["new overview"]);
+        assert!(instructions.contains("second task") && !instructions.contains("first task"));
+        assert_eq!(instructions.matches("inline").count(), 1);
+    }
+
+    #[test]
+    fn tagged_instructions_preserve_literal_preset_order() {
+        let dir = fixture();
+        let root = dir.path();
+        fs::write(
+            root.join("presets.json"),
+            r#"[{"name":"First","text":"literal {{TASK_DESCRIPTION}}"},{"name":"Second","text":"second preset"}]"#,
+        ).unwrap();
+        fs::write(root.join("task.txt"), "file task").unwrap();
+        let settings = recipe(
+            root,
+            &[
+                "--preset",
+                "Second",
+                "--preset",
+                "First",
+                "--task-file",
+                "task.txt",
+                "--task",
+                "inline task",
+                "--output",
+                "result.txt",
+            ],
+        );
+        let (code, report) = deliver(&settings);
+        assert_eq!(code, 0, "{:?}", report.errors);
+        let bytes = fs::read_to_string(root.join("result.txt")).unwrap();
+        assert!(bytes.starts_with("<keep.rs>\nfn keep() {}\n\n</keep.rs>\n\n"));
+        assert!(bytes.ends_with("\n[Additional Commands]\n\nsecond preset\n\nliteral {{TASK_DESCRIPTION}}\n\n## Primary task\nfile task\n\ninline task\n\n\n"));
     }
 
     fn recipe(root: &Path, extra: &[&str]) -> Box<ResolvedSettings> {

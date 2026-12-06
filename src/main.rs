@@ -1,4 +1,5 @@
 //! Native GUI and CLI dispatch; both export through the shared generation engine.
+mod ai_text;
 mod app_controller;
 mod app_job;
 mod assembled_preview;
